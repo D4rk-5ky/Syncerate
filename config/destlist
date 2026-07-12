@@ -1,0 +1,5 @@
+Storage/Example-Dataset-07/Example-Dataset-02
+Storage/Example-Dataset-07/DataSet With Spaces
+#Storage/Example-Dataset-07/Example-Dataset-08: --recvoptions="o recordsize=1M o compression=zstd-9"
+Storage/Example-Dataset-07/Example-Dataset-08
+Storage/Example-Dataset-07/Example-Dataset-09: --recvoptions="o recordsize=1M o compression=zstd-9"
