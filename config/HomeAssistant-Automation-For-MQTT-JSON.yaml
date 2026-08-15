@@ -1,23 +1,23 @@
 alias: Timeshift BTRFS Sync - MQTT - All Servers
 description: >-
   Handle timeshift-btrfs-sync success, failure, or unknown reports from all
-  configured servers independently over MQTT JSON status messages.
+  configured servers independently over dedicated non-retained MQTT JSON status topics.
 triggers:
   - trigger: mqtt
     id: example_host_a
-    topic: homeassistant/timeshift-btrfs-sync/example-host-a-timeshift/status
+    topic: homeassistant/timeshift-btrfs-sync/example-host-a-timeshift/json-status
   - trigger: mqtt
     id: example_host_d
-    topic: homeassistant/timeshift-btrfs-sync/example-host-d-timeshift/status
+    topic: homeassistant/timeshift-btrfs-sync/example-host-d-timeshift/json-status
   - trigger: mqtt
     id: example_host_e
-    topic: homeassistant/timeshift-btrfs-sync/example-host-e-timeshift/status
+    topic: homeassistant/timeshift-btrfs-sync/example-host-e-timeshift/json-status
   - trigger: mqtt
     id: example_host_b
-    topic: homeassistant/timeshift-btrfs-sync/example-host-b/status
+    topic: homeassistant/timeshift-btrfs-sync/example-host-b/json-status
   - trigger: mqtt
     id: example_host_c
-    topic: homeassistant/timeshift-btrfs-sync/example-host-c-timeshift/status
+    topic: homeassistant/timeshift-btrfs-sync/example-host-c-timeshift/json-status
 conditions: []
 actions:
   - variables:
