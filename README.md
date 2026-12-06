@@ -2,7 +2,7 @@
 
 Syncerate processes each matching source and destination ZFS dataset pair listed in two text files. Dataset pairs run sequentially, and optional retry handling can repeat an individual pair when a Broken Pipe occurs.
 
-Current version: `0.4.54`
+Current version: `0.4.56`
 
 ## ⚠️ Disclaimer / Liability
 
@@ -95,7 +95,7 @@ Release builds can include a single-file executable at `dist/Syncerate`. The exe
 
 The executable does not bundle external operating-system programs. `syncoid`/Sanoid, OpenSSH, ZFS commands, and the optional local `mail` command must still exist on the target system when the corresponding Syncerate features use them. Configuration files and source/destination list files also remain external so they can be edited normally.
 
-The included `dist/Syncerate` is built from this release and reports `Syncerate 0.4.54`. It is a Linux x86-64 build; use the Python source or rebuild locally if your system is incompatible. Verify its version with `./dist/Syncerate --version` before scheduling it.
+The included `dist/Syncerate` is built from this release and reports `Syncerate 0.4.56`. It is a Linux x86-64 build; use the Python source or rebuild locally if your system is incompatible. Verify its version with `./dist/Syncerate --version` before scheduling it.
 
 PyInstaller output is platform-specific. A Linux x86-64 build is for compatible Linux x86-64 systems; build separately on Linux ARM/Raspberry Pi, Windows, or macOS for those platforms. PyInstaller is not a cross-compiler. Syncerate itself uses POSIX locking, PTYs and Unix account lookup; its supported runtime is Linux with ZFS. Rebuilding on Windows does not make those dependencies available.
 
@@ -171,7 +171,7 @@ Syncerate has four application flags. `--conf`/`-c` selects the required setting
 | `-c FILE`, `--conf FILE` | Yes for normal and dry runs | Selects the required Syncerate TOML configuration file. There is no implicit/default config path. Relative paths are resolved from the current working directory. Every run takes a non-blocking, exclusive per-file `flock` before starting work. |
 | `--dry-run` | No | Still acquires the same per-TOML lock as a real run. Forces dry-run on even when `[runtime].DryRun = false` in the selected settings file. It never forces a configured dry run off. The dry-run behavior validates configuration/dataset pairing, reports every exact planned Syncoid command, follows the normal success-notification controls, and does not start Syncoid, request credentials, start the private ssh-agent, or execute `SystemAction`. |
 | `-h`, `--help` | No | Prints the complete command syntax, flag descriptions, and examples, then exits with argparse's normal success status. It does not load the configuration, create logs, read dataset lists, request credentials, or start Syncoid. |
-| `--version` | No | Prints `<program-name> 0.4.54` for the 0.4.54 source entry point and for a standalone executable rebuilt from this release. The program name reflects the entry point used. The bundled Linux x86-64 `dist/Syncerate` reports 0.4.54. The flag exits without starting a replication run. |
+| `--version` | No | Prints `<program-name> 0.4.56` for the 0.4.56 source entry point and for a standalone executable rebuilt from this release. The program name reflects the entry point used. The bundled Linux x86-64 `dist/Syncerate` reports 0.4.56. The flag exits without starting a replication run. |
 
 ### `--conf FILE` / `-c FILE`
 
@@ -234,7 +234,7 @@ Use this to see the executable's current syntax and examples. No `--conf` argume
 ./dist/Syncerate --version
 ```
 
-No `--conf` argument is needed when requesting the version. The displayed executable name intentionally follows the actual entry point, so source and PyInstaller builds do not have to pretend to have the same filename. Both source and included standalone executable report version `0.4.54`.
+No `--conf` argument is needed when requesting the version. The displayed executable name intentionally follows the actual entry point, so source and PyInstaller builds do not have to pretend to have the same filename. Both source and included standalone executable report version `0.4.56`.
 
 Run the packaged regression suite after installation or modification with:
 
@@ -249,17 +249,17 @@ The suite uses Python's standard `unittest` framework and the same `pexpect` dep
 Put one source dataset on each active line:
 
 ```text
-Storage/Home-Assistant
-Storage/Media
-Storage/DataSet With Spaces
+tank/Example-App
+tank/Example-Media
+tank/DataSet With Spaces
 ```
 
-Blank lines and lines beginning with `#` are ignored. Each source and destination file must contain at least one active dataset. Dataset names must not end with `/`; a trailing slash is rejected so two malformed names cannot accidentally match on an empty final component.
+Blank lines and lines beginning with `#` are ignored. Windows (CRLF) line endings and a UTF-8 byte-order mark added by some editors are tolerated. Each source and destination file must contain at least one active dataset. Dataset names must not end with `/`; a trailing slash is rejected so two malformed names cannot accidentally match on an empty final component.
 
 Write dataset names containing spaces normally. Do not add shell escape characters:
 
 ```text
-Storage/DataSet With Spaces
+tank/DataSet With Spaces
 ```
 
 ## Destination dataset list
@@ -267,9 +267,9 @@ Storage/DataSet With Spaces
 Put one destination dataset on each active line in the same order as the source list:
 
 ```text
-BackUp/Home-Assistant
-BackUp/Media
-BackUp/DataSet With Spaces
+backuppool/Example-App
+backuppool/Example-Media
+backuppool/DataSet With Spaces
 ```
 
 Pairing is positional:
@@ -285,15 +285,15 @@ The two files must contain the same number of active lines. The final dataset co
 Valid:
 
 ```text
-Storage/Home-Assistant
-BackUp/Home-Assistant
+tank/Example-App
+backuppool/Example-App
 ```
 
 Invalid:
 
 ```text
-Storage/Home-Assistant
-BackUp/Grafana
+tank/Example-App
+backuppool/Example-Metrics
 ```
 
 The matching final name protects against accidentally pairing unrelated datasets. Syncerate checks **all pairs, including the final list entry, before starting any Syncoid command**. Comparison is positional and case-sensitive. Source and destination prefixes may differ, but their final dataset components after `/` must be identical. Extra Syncoid arguments following the destination's first `: ` separator do not affect the comparison.
@@ -317,7 +317,7 @@ The runtime missing-dataset/pool exception described below never bypasses this p
 Add arguments that apply to only one destination after a colon followed by one space:
 
 ```text
-BackUp/Media: --recvoptions="o recordsize=1M o compression=zstd-9"
+backuppool/Example-Media: --recvoptions="o recordsize=1M o compression=zstd-9"
 ```
 
 The separator must be exactly:
@@ -329,7 +329,7 @@ The separator must be exactly:
 Remote destinations remain supported because the SSH `host:dataset` colon has no following space, while Syncerate splits only on the **first** exact colon-space separator:
 
 ```text
-backupuser@192.0.2.20:BackUp/Media: --recvoptions="o compression=zstd"
+backupuser@192.0.2.20:backuppool/Example-Media: --recvoptions="o compression=zstd"
 ```
 
 The text after the separator is parsed with `shlex` as command arguments and appended to the Syncoid command for that dataset pair only. Because only the first `: ` separator is consumed, quoted argument values may themselves contain `: ` text without changing the destination dataset.
@@ -457,7 +457,7 @@ BrokenPipeRetryWaitSeconds = 10
 | `[home_assistant]` | `Use_HomeAssistant` | No | Boolean; defaults to `false`. Enables the legacy retained `online` availability publication when legacy MQTT is also enabled. |
 | `[home_assistant]` | `HomeAssistant_Available` | When HA integration is enabled | Availability topic. |
 | `[logging]` | `DateTime` | Yes | Python `strftime` pattern used in log filenames. |
-| `[logging]` | `LogDestination` | Yes | Directory for `.log`, `.err`, and `.out`, or string `"No"` for terminal-only logging. |
+| `[logging]` | `LogDestination` | Yes | Directory for `.log`, `.err`, and `.out`, or string `"No"` for terminal-only logging. Log files are always written as UTF-8, independent of the system locale; bytes in Syncoid/SSH output that are not valid UTF-8 are shown as the replacement character instead of stopping the run. |
 | `[runtime]` | `DryRun` | No | Boolean; defaults to `false`. Safe planning/report mode. `--dry-run` can force it on. |
 | `[runtime]` | `SystemAction` | Yes | Trusted shell command run only after successful real replication, or string `"No"` to disable. Always skipped in dry-run. |
 | `[runtime]` | `ContinueOnMissingDataset` | No | Boolean; defaults to `false`. `false` records the first recognized missing dataset/pool and stops before the next pair. `true` records the failure and continues later pairs. **Either mode still ends in failure with exit `8` and failure reporting.** |
@@ -589,11 +589,24 @@ bytes or speed. Final results preserve the latest readings without forcing
 
 Home Assistant MQTT Discovery creates one device per backup with live status,
 current dataset, total/completed/failed dataset counts, bytes, elapsed runtime,
-heartbeat timestamp, the four dataset transfer measurements, and retained last result. Live sensors use
+heartbeat timestamp, the four dataset transfer measurements, and retained last result. While a
+pair is still transferring it is counted neither as completed nor as failed; the
+failed count only rises when a pair actually fails. Live sensors use
 `expire_after = LiveHeartbeatSeconds * 3`; the retained last-result sensor has
 **no expiry**. A stale heartbeat makes live sensors unavailable (unknown
 interruption), not conclusively `failed`. Stale live status is expected a few
 minutes *after* a normal completion; use last result for historical outcome.
+
+On a successful run, the final live state and retained last result are published
+after success mail/MQTT and **before** `SystemAction` runs, so a shutdown or reboot
+action cannot prevent the success result from reaching Home Assistant.
+
+Each Discovery entry carries both the legacy `object_id` (honoured by Home
+Assistant releases before 2026.4) and `default_entity_id` (used by 2026.4 and
+newer, which ignore `object_id`). Both produce entity IDs of the form
+`sensor.syncerate_<backup_id>_<sensor>`; for `default_entity_id` any character
+that Home Assistant does not allow in entity IDs (such as `-`) becomes `_`.
+Entities that Home Assistant has already registered keep their existing IDs.
 
 **Home Assistant/Pushover alert examples:** `config/HomeAssistant-Live-Backup-Alerts.yaml`
 includes optional failure/duplicate alerts, heartbeat-missing-while-running
@@ -935,8 +948,8 @@ Use_MQTT = true
 SendMQTTOnSuccess = true
 broker_address = "192.0.2.30"
 broker_port = 1883
-mqtt_username = "syncerate"
-mqtt_password = "secret"
+mqtt_username = "example_user"
+mqtt_password = "REPLACE_WITH_PASSWORD"
 mqtt_topic = "home-assistant/syncerate/command"
 mqtt_message = "ON"
 ```
@@ -1023,14 +1036,14 @@ Failure JSON example for a missing ZFS dataset:
   "planned_datasets": [],
   "exit_code": 8,
   "error": "1 dataset pair(s) failed because a ZFS dataset or pool was missing.",
-  "stderr": "- Storage/Missing -> Backup/Missing\n  cannot open 'Storage/Missing': dataset does not exist",
+  "stderr": "- tank/Missing -> backuppool/Missing\n  cannot open 'tank/Missing': dataset does not exist",
   "warning": false,
   "skipped_datasets": [],
   "failed_datasets": [
     {
-      "source": "Storage/Missing",
-      "destination": "Backup/Missing",
-      "reason": "cannot open 'Storage/Missing': dataset does not exist"
+      "source": "tank/Missing",
+      "destination": "backuppool/Missing",
+      "reason": "cannot open 'tank/Missing': dataset does not exist"
     }
   ]
 }
@@ -1110,27 +1123,27 @@ SystemAction = "/path/to/trusted-script.sh"
 
 The command is executed through a shell only after all dataset transfers succeed, configured success MQTT publishing has completed when `SendMQTTOnSuccess` allows it, and configured success email has been attempted when `SendMailOnSuccess` allows it. dry-run mode always skips `SystemAction`, even when it is configured. Configure only trusted commands. A system-action exception or non-zero shell return code is logged explicitly, but it remains a best-effort post-run action and does not change an otherwise successful Syncerate exit code.
 
-When email and a system action are both enabled, Syncerate waits two minutes before executing the action so the local mail command has time to finish before a shutdown or reboot.
+When a success email was sent (`Mail` set and `SendMailOnSuccess = true`) and a system action is enabled, Syncerate waits two minutes before executing the action so the local mail command has time to finish before a shutdown or reboot. When no success email is sent, the action runs without that delay.
 
 ## Safe first test
 
 Create a small source dataset and file:
 
 ```bash
-sudo zfs create Storage/Syncerate-Test
-sudo touch /Storage/Syncerate-Test/testfile
+sudo zfs create tank/Syncerate-Test
+sudo touch /tank/Syncerate-Test/testfile
 ```
 
 Use this source-list entry:
 
 ```text
-Storage/Syncerate-Test
+tank/Syncerate-Test
 ```
 
 Use a destination entry with the same final dataset name:
 
 ```text
-BackUp/Syncerate-Test
+backuppool/Syncerate-Test
 ```
 
 Use a local test command:
@@ -1248,10 +1261,12 @@ A dry-run JSON success is a planning report, so exclude `dry_run: true` reports 
 | `./build-pyinstaller.sh` | Rebuild and verify the standalone binary; recreates `dist/` and removes generated `.build/` work. Keep custom files outside those directories. `PYTHON_BIN=/path/to/python ./build-pyinstaller.sh` selects the builder interpreter. |
 | `python3 -m unittest discover -s tests -v` | Run regressions with simulated children/notifications and a localhost MQTT packet fixture. |
 | `python3 -m unittest tests.test_mqtt_compatibility -v` | Check callback compatibility and every MQTT publisher using the installed Paho against a localhost fixture. If optional Paho is absent, only its three network tests are skipped. |
-| `sudo zfs create Storage/Syncerate-Test` / `sudo touch /Storage/Syncerate-Test/testfile` | Create the disposable test dataset and its test file for the first-run example. |
+| `python3 -m unittest tests.test_privacy_hygiene -v` | Check that tracked text files use only documentation-reserved or loopback IP addresses, images carry no metadata, the GitHub Pages layout has no hardcoded verification token, and `.gitignore` still protects secrets and local files. Reads local files only. |
+| `python3 -m unittest tests.test_review_regressions -v` | Check the 0.4.56 review fixes: live counters for in-progress pairs, live result published before `SystemAction`, valid Home Assistant `default_entity_id`s, tolerance of non-UTF-8 child output and BOM-prefixed lists, UTF-8 log files, bounded progress buffering, and the success-mail delay rule. Uses short local child processes only. |
+| `sudo zfs create tank/Syncerate-Test` / `sudo touch /tank/Syncerate-Test/testfile` | Create the disposable test dataset and its test file for the first-run example. |
 | `sudo zfs list` / `sudo zfs list -t snapshot` | Inspect datasets and snapshots after testing. |
 | `zpool list` / `zfs list -o name,used,avail,quota,refquota` | Inspect capacity, available space and quotas after an out-of-space failure. |
 | `syncoid SourceDataSet DestDataSet ...` | The external replication command expanded by Syncerate. `--compress none` selects uncompressed transfer, `--sshport` sets the SSH port, `--sshkey` selects the identity, `--no-privilege-elevation` uses the account's existing ZFS permissions, and destination `--recvoptions` passes ZFS receive options. Other Syncoid flags belong to the installed Syncoid version; check `syncoid --help` before using them. |
 | `shutdown -P now` / `reboot` / `/path/to/trusted-script.sh` | Examples of optional post-success shell actions running as Syncerate's account. |
 
-`VERSIONING.md` is the canonical change ledger. Function/command internals are explained in `commented_code_map.md`; release checks and limitations are recorded in `VERIFICATION.md`.
+`VERSIONING.md` is the canonical change ledger. Function/command internals are explained in `commented_code_map.md`. Internal release-verification records are kept out of the distributed project and the Git repository (see `.gitignore`).

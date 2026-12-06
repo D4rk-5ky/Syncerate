@@ -40,7 +40,9 @@ def missmatchinglists(
 def read_dataset_list(path: str) -> list[str]:
     """Read active dataset-list lines, ignoring blanks and comments."""
 
-    with open(path, "r", encoding="utf-8") as dataset_file:
+    # utf-8-sig drops a byte-order mark some editors add; otherwise it would
+    # become an invisible first character of the first dataset name.
+    with open(path, "r", encoding="utf-8-sig") as dataset_file:
         return [
             line.strip()
             for line in dataset_file

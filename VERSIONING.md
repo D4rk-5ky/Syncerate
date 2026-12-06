@@ -16,6 +16,42 @@ The patch number rolls over as follows:
 
 It must never become `0.0.100`.
 
+## 0.4.56 — 2026-12-06
+
+Previous version: `0.4.55`.
+
+Full code review release. Every module was reviewed against the code map, and each defect below was reproduced with a real scenario before it was fixed. No configuration option, command-line flag, exit code or replication safety policy changed.
+
+- Bug fix (live MQTT): the live "Failed datasets" value counted the pair that was still transferring as failed, so a healthy run reported 1 failure during every transfer. In-progress pairs are now excluded; real failures and final results are unchanged.
+- Bug fix (live MQTT): the final live result and retained last result were published only after `SystemAction` returned. A shutdown or reboot action ended the process first, so Home Assistant never received the success and the heartbeat-lost alert fired instead. The live result is now published and flushed after success mail/MQTT and before `SystemAction`.
+- Bug fix: Syncoid/SSH output that was not valid UTF-8 (for example a Latin-1 login banner) raised an unhandled decode error and aborted the run with exit 2. Undecodable bytes are now replaced; the same applies to the `ssh-add` child.
+- Bug fix (performance): pexpect kept every pv/mbuffer progress redraw in its search buffer and re-scanned the whole buffer on each read, so CPU use grew with transfer duration (about 0.35 s per read after 12 hours of output). Progress redraws ending in a lone carriage return are now consumed as they arrive. Error, prompt, warning and out-of-space detection, the `.out` log and byte accounting are unchanged.
+- Bug fix: `.log`/`.err` files followed the system locale encoding while the mail builder read them as UTF-8. Under a Latin-1 locale, non-ASCII text such as a Danish backup comment stopped the success or failure email from being sent; under an ASCII locale those log lines were dropped. Log files are now always UTF-8, and the mail builder tolerates undecodable bytes.
+- Bug fix: a UTF-8 byte-order mark at the start of a dataset list became an invisible part of the first dataset name, which then failed at run time. Dataset lists now ignore a byte-order mark.
+- Compatibility (Home Assistant): Home Assistant 2026.4 and newer ignore the `object_id` discovery key, so live sensors were created with generic entity IDs. Discovery now also publishes a valid `default_entity_id` (`sensor.syncerate_<backup_id>_<sensor>`, with characters that entity IDs do not allow, such as `-`, replaced by `_`). `unique_id` is unchanged, so already-registered entities keep their IDs.
+- Behaviour fix: `SystemAction` waited 120 seconds for the success email even when `SendMailOnSuccess = false` meant no email was sent. The delay now only follows a sent success email.
+- Tests: added `tests/test_review_regressions.py` (19 tests). 14 of them fail on 0.4.55 and all pass on 0.4.56; the other 5 are safety checks proving out-of-space, missing-dataset, password-prompt and warning detection still work right after progress output.
+- Documentation: updated README (live counters, result timing, Home Assistant entity IDs, dataset-list encoding, log encoding, mail delay, test command table), `commented_code_map.md` (all changed functions and the new test module) and this file.
+- Version: advanced source, build-script expectation and packaging-test expectation by exactly 0.0.1 to `0.4.56`, and rebuilt the Linux x86-64 standalone `dist/Syncerate` from this source with the pinned build requirements.
+
+## 0.4.55 — 2026-12-06
+
+Previous version: `0.4.54`.
+
+Privacy and repository-hygiene release. No application code, configuration option, command-line flag, default, safety check, replication behavior, notification policy or exit code changed.
+
+- Privacy: replaced a private-network IP address in a test fixture's simulated OpenSSH known-hosts warning with a documentation-reserved address. The test's purpose (a known-hosts warning stays nonfatal) is unchanged.
+- Privacy: replaced ZFS pool and dataset names in README examples and in `config/example-source-file` / `config/example-dest-file` with clearly fictional names (`tank`, `backuppool`, `other-pool`, `Example-App`, `Example-Media`, `Example-Metrics`, sequential `Example-Dataset-NN`). The examples demonstrate the same syntax, including names with spaces, per-destination arguments, remote destinations and the matching/mismatching pair rules.
+- Privacy: replaced two MQTT topic segments in the Home Assistant daily-backup automation example that named other locally used tools with generic example names.
+- Privacy: replaced a weak literal MQTT username/password pair in a README configuration example with clearly identifiable placeholders that cannot accidentally work as real credentials.
+- Privacy: stripped embedded metadata (display colour profile naming a monitor model, XMP capture data) from both Home Assistant screenshots. Pixel content is unchanged.
+- Privacy: removed a hardcoded Google site-verification account token from the GitHub Pages layout. The `<meta>` tag is now emitted only when `google_site_verification` is set in the site configuration.
+- Removed `VERIFICATION.md` and `PACKAGE_MANIFEST.json` from the distributed project: they were internal release-verification records, which are not distributed. Release history remains in this file.
+- Repository hygiene: extended `.gitignore` to cover environment files, credentials and keys, runtime state/PID/lock files, databases and dumps, crash dumps, coverage/tox caches, virtual environments, distribution archives, OS/editor files and internal audit/verification reports. All previous rules are kept, and the example TOML and `dist/README.md` stay explicitly allowed.
+- Tests: added `tests/test_privacy_hygiene.py` (five local-only regressions): documentation/loopback-only IPv4 addresses in text files, no metadata chunks in PNGs, no literal site-verification token, no internal report files, and required `.gitignore` coverage.
+- Documentation: updated README (version, examples, test command table), `commented_code_map.md` (new test module, `.gitignore`, layout and screenshot notes, corrected stale 31-option references to the current 38) and this file.
+- Version: advanced source, build-script expectation and packaging-test expectation by exactly 0.0.1 to `0.4.55`, and rebuilt the Linux x86-64 standalone `dist/Syncerate` from this source with the pinned build requirements.
+
 ## 0.4.54 — 2026-10-26
 
 Previous version: `0.4.53`.

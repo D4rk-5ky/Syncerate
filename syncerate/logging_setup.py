@@ -63,12 +63,14 @@ def get_logger(run_context: RunContext) -> logging.Logger:
 
         os.makedirs(run_context.log_destination, exist_ok=True)
 
-        info_handler = logging.FileHandler(run_context.log_file, mode="w")
+        # Always UTF-8: the mail builder reads these files back as UTF-8, and a
+        # locale-dependent encoding could drop records or break mail delivery.
+        info_handler = logging.FileHandler(run_context.log_file, mode="w", encoding="utf-8")
         info_handler.setFormatter(formatter)
         info_handler.setLevel(logging.INFO)
         logger.addHandler(info_handler)
 
-        error_handler = logging.FileHandler(run_context.error_file, mode="w")
+        error_handler = logging.FileHandler(run_context.error_file, mode="w", encoding="utf-8")
         error_handler.setFormatter(formatter)
         error_handler.setLevel(logging.ERROR)
         logger.addHandler(error_handler)

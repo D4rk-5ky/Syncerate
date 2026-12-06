@@ -36,6 +36,18 @@ def backup_identity(config_path: str, hostname: Optional[str] = None) -> tuple[s
     return f"{host_label[:30]}_{stem[:40]}_{fingerprint}", machine
 
 
+def ha_entity_slug(text: str) -> str:
+    """Return a Home Assistant-valid entity object ID (``[a-z0-9_]``, no ``__``).
+
+    HA 2026.4+ ignores the legacy ``object_id`` discovery key and only honours
+    ``default_entity_id``, which must be a valid entity ID. Backup IDs may
+    contain hyphens, which entity IDs do not allow, so they are normalized.
+    """
+    slug = re.sub(r"[^a-z0-9]+", "_", text.lower())
+    slug = re.sub(r"_+", "_", slug).strip("_")
+    return slug or "syncerate"
+
+
 def discovery_messages(monitor: "LiveBackupMonitor") -> list[dict[str, Any]]:
     """Build retained HA MQTT discovery for live sensors and the last result."""
     cfg = monitor.config
@@ -66,7 +78,10 @@ def discovery_messages(monitor: "LiveBackupMonitor") -> list[dict[str, Any]]:
         payload = {
             "name": name,
             "unique_id": f"syncerate_{monitor.backup_id}_{key}",
+            # object_id is kept for Home Assistant releases before 2026.4;
+            # newer releases ignore it and use default_entity_id instead.
             "object_id": f"syncerate_{monitor.backup_id}_{key}",
+            "default_entity_id": "sensor." + ha_entity_slug(f"syncerate_{monitor.backup_id}_{key}"),
             "device": device,
             "state_topic": monitor.status_topic,
             "value_template": "{{ " + template + " }}",
@@ -95,6 +110,7 @@ def discovery_messages(monitor: "LiveBackupMonitor") -> list[dict[str, Any]]:
         "name": "Last result",
         "unique_id": f"syncerate_{monitor.backup_id}_last_result",
         "object_id": f"syncerate_{monitor.backup_id}_last_result",
+        "default_entity_id": "sensor." + ha_entity_slug(f"syncerate_{monitor.backup_id}_last_result"),
         "device": device,
         "state_topic": monitor.last_result_topic,
         "value_template": "{{ value_json.status }}",
@@ -263,6 +279,12 @@ class LiveBackupMonitor:
 
     def progress(self, stage: str, pair: DatasetPair, summary: ReplicationSummary) -> None:
         """Update one dataset's progress after runner state changes."""
+        # The runner counts a pair as attempted before it starts, so its
+        # attempted-minus-completed figure includes the pair that is still
+        # transferring. While a pair is in progress ("started"/"updated"),
+        # it has not failed; only "failed"/"completed" or finish() are final.
+        in_progress = 1 if stage in ("started", "updated") else 0
+        failed_now = max(0, summary.failed_datasets - in_progress)
         with self._lock:
             if stage == "started":
                 self._state.update({
@@ -277,7 +299,7 @@ class LiveBackupMonitor:
                 "current_dataset": f"{pair.source} -> {pair.destination}",
                 "total_datasets": summary.total_datasets,
                 "completed_datasets": summary.completed_datasets,
-                "failed_datasets": summary.failed_datasets,
+                "failed_datasets": failed_now,
                 "data_transferred_bytes": summary.transferred_bytes,
                 "data_transferred_complete": summary.transfer_measurement_complete,
             })
@@ -363,6 +385,9 @@ class LiveBackupMonitor:
             cleanup.join(timeout=0.75)
             if cleanup.is_alive():
                 self.logger.warning("Live MQTT shutdown exceeded 0.75 seconds; exiting without waiting for the broker")
+            # stop() may run once before SystemAction and again in main()'s
+            # finally block; release the client so the second call is a no-op.
+            self._client = None
         self._connected.clear()
 
 

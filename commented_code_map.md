@@ -1,6 +1,6 @@
 # Syncerate commented code map
 
-This document maps the modular Syncerate implementation in version `0.4.54`. It explains what every module, class, function, command stage, and safety branch does and why it exists.
+This document maps the modular Syncerate implementation in version `0.4.56`. It explains what every module, class, function, command stage, and safety branch does and why it exists.
 
 ## Application layout
 
@@ -37,6 +37,8 @@ tests/
 ├── test_mqtt_compatibility.py
 ├── test_notifications.py
 ├── test_packaging.py
+├── test_privacy_hygiene.py
+├── test_review_regressions.py
 ├── test_syncoid_runner.py
 ├── test_system_actions.py
 └── test_transfer_progress.py
@@ -93,7 +95,7 @@ Keeping `sys.exit()` at this boundary means internal modules return values or ra
 ### `VERSION` and `__version__`
 
 ```python
-VERSION = "0.4.54"
+VERSION = "0.4.56"
 __version__ = VERSION
 ```
 
@@ -173,6 +175,13 @@ produces a short topic-safe hostname/config stem and appends 12 hex digits from 
 SHA-256 hash of host plus full canonical path. The display name does not affect
 identity; different hosts and directories get independent topics.
 
+### `ha_entity_slug(text)`
+
+Normalizes text to a Home Assistant entity object ID: lowercase `[a-z0-9_]`,
+runs collapsed to one underscore, no leading/trailing underscore (falls back to
+`syncerate`). Needed because backup IDs may contain `-`, which entity IDs do
+not allow; an invalid `default_entity_id` would be rejected by Home Assistant.
+
 ### `discovery_messages(monitor)`
 
 Creates **thirteen retained** Home Assistant MQTT Discovery messages: twelve live
@@ -184,7 +193,11 @@ based on the backup's stable ID. Progress fields are numeric measurements;
 JSON null maps to unknown through the plain value template. The percentage sensor
 also exposes the full current Syncoid heading and counter-observation timestamp
 as attributes, avoiding HA's short sensor-state length limit. Returns no messages
-when discovery is disabled.
+when discovery is disabled. Every entry carries the legacy `object_id` (for
+Home Assistant before 2026.4) and `default_entity_id = "sensor." +
+ha_entity_slug(...)` (Home Assistant 2026.4+ ignores `object_id` and only
+honours `default_entity_id`). `unique_id` is unchanged, so entities already in
+the Home Assistant registry keep their IDs.
 
 ### `LiveBackupMonitor.__init__(config, logger, *, dry_run=False)`
 
@@ -239,7 +252,12 @@ the backup proceeds even if live MQTT support is unavailable.
 ### `LiveBackupMonitor.progress(stage, pair, summary)`
 
 Runner callback called when a pair starts (clearing all prior stream fields), finishes a transfer attempt,
-completes or is skipped due to missing data. Copies the existing exact dataset
+completes or is skipped due to missing data. The runner increments
+`attempted_datasets` before a pair starts, so `summary.failed_datasets`
+(attempted minus completed) includes the pair that is still running. For the
+in-progress stages `started` and `updated` the monitor therefore subtracts that
+one pair; `failed`, `completed` and `finish()` use the exact counts. Without
+this, the live "Failed datasets" sensor showed 1 during every healthy transfer. Copies the existing exact dataset
 counters and most recently measured transfer total; no extra ZFS work and no
 new timeout/retry behavior. Sends an immediate status update after non-start
 stages (including the start of a new pair), in addition to periodic heartbeats.
@@ -272,7 +290,9 @@ runs; monitoring failures never replace real replication/notification errors.
 
 Stops the heartbeat thread and releases the Paho network loop/client in the
 application `finally` block, before releasing the TOML lock; prevents a
-completed job from continuing to send a running heartbeat.
+completed job from continuing to send a running heartbeat. It is idempotent:
+after cleanup it sets the client to `None`, because a successful run calls it
+once before `SystemAction` (to flush the final result) and again in `finally`.
 
 ### `publish_duplicate_event(config, logger, *, reason, exit_code)`
 
@@ -514,6 +534,11 @@ When file logging is enabled, also adds:
 - an INFO `.log` handler;
 - an ERROR-only `.err` handler.
 
+Both file handlers are opened with `encoding="utf-8"`. The default would follow
+the process locale; under a Latin-1 or ASCII locale non-ASCII text (for example
+a Danish `BackupComment`) was then written in a different encoding or dropped,
+and `MailTo()`, which reads the files back as UTF-8, failed to send the mail.
+
 Existing handlers are closed and removed first so repeated `main()` calls in tests do not duplicate output.
 
 ### `get_console_logger()`
@@ -572,7 +597,7 @@ The original parameter names and messages are preserved for behavior compatibili
 
 ### `read_dataset_list(path)`
 
-Reads active lines from a source or destination file. It strips surrounding whitespace and ignores:
+Reads active lines from a source or destination file using `utf-8-sig`, so a UTF-8 byte-order mark written by some editors is removed instead of becoming an invisible first character of the first dataset name. It strips surrounding whitespace (including CR from CRLF files) and ignores:
 
 - blank lines;
 - lines beginning with `#`.
@@ -643,7 +668,7 @@ Small local formatter that forwards the already captured runtime plus `DryRun`/p
 
 ### `inline_failure_logs()` (nested inside `MailTo`)
 
-Reusable failed-mail body builder: reads `.err` and, when present, `.out` and includes their contents after the final run summary/failure reason. The same log files are also sent as attachments by the existing mail branches; the helper consolidates previously duplicated read/format code and adds inline logs to the missing-dataset branch.
+Reusable failed-mail body builder: reads `.err` and, when present, `.out` (with `errors="replace"`, so an undecodable byte can never prevent the failure mail) and includes their contents after the final run summary/failure reason. The same log files are also sent as attachments by the existing mail branches; the helper consolidates previously duplicated read/format code and adds inline logs to the missing-dataset branch.
 
 ### `send_mail(subject, body, recipient, attachment_files=None)`
 
@@ -736,7 +761,7 @@ Chooses the correct `MailTo()` variant from the error kind and forwards the capt
 
 Runs the configured successful-run shell command.
 
-When mail is also enabled, the existing two-minute delay is preserved to allow the mail command time before a shutdown or similar action. Without mail, the command runs immediately.
+When a success email was actually sent (`Mail` enabled **and** `SendMailOnSuccess = true`), the existing two-minute delay is preserved to allow the mail command time before a shutdown or similar action. Otherwise the command runs immediately; waiting for an email that was never sent served no purpose.
 
 It uses:
 
@@ -931,7 +956,9 @@ consumption, timeouts and cleanup policy are unchanged.
 
 ### `ssh_command(syncoid_command, password, run_context, logger, retry_broken_pipe=False, process_env=None, continue_without_resume=True, transfer_callback=None)`
 
-Starts Syncoid under Pexpect using an argv list and optional private-agent environment. The monitor processes warnings as complete lines before considering error/prompt matches on the same line. Labels `WARN` and `WARNING` are matched case-insensitively at a line boundary, with optional indentation. A following delimiter is required so an ordinary word such as `WARNINGS` is not mistaken for a warning.
+Starts Syncoid under Pexpect using an argv list and optional private-agent environment. The child is decoded as UTF-8 with `codec_errors="replace"`: SSH banners, remote shells and ZFS can emit bytes that are not UTF-8, and with strict decoding a single such byte raised `UnicodeDecodeError` and aborted the whole run with exit 2. The same applies to the `ssh-add` child.
+
+`PATTERN_PROGRESS_REFRESH` (`\r(?=[^\r\n])`, the last pattern) consumes output up to a lone carriage return that is followed by more output, i.e. pv/mbuffer progress redraws. Pexpect keeps all unmatched output in its buffer and re-scans the whole buffer on every read; without this pattern, hours of pv refreshes made each read slower (about 0.35 s per read after 12 hours) and CPU use grew with transfer duration. Because it is listed last, any other pattern starting at or before the same position wins a tie, and no other pattern can span a lone CR. `\r\n` line endings are never consumed, including when the `\n` arrives in a later read. The raw `.out` logfile and the `TransferByteCounter` (`logfile_read`) still receive all output unchanged. A side effect is that `child.before` (used for bounded error context) no longer contains megabytes of progress redraws. The monitor processes warnings as complete lines before considering error/prompt matches on the same line. Labels `WARN` and `WARNING` are matched case-insensitively at a line boundary, with optional indentation. A following delimiter is required so an ordinary word such as `WARNINGS` is not mistaken for a warning.
 
 Warning behavior:
 
@@ -995,7 +1022,7 @@ Writes the appropriate final diagnostics for:
 
 List validation already writes its detailed message in `datasets.py`, so it is not duplicated here.
 
-### `successfull_run(app_config, run_context, logger, replication_summary=None, runtime_seconds=None, *, dry_run=False, dry_run_report="", dry_run_dataset_pairs=None)`
+### `successfull_run(app_config, run_context, logger, replication_summary=None, runtime_seconds=None, *, dry_run=False, dry_run_report="", dry_run_dataset_pairs=None, before_system_action=None)`
 
 Runs the common successful-completion stage for both real replication and application-level dry run. For compatibility, real callers can also supply a Broken Pipe warning summary; current `main()` stops on retry exhaustion before reaching that compatibility case:
 
@@ -1003,7 +1030,8 @@ Runs the common successful-completion stage for both real replication and applic
 2. when `send_mqtt_on_success` is true, publish normal retained/JSON real success signals or the safe non-retained dry-run JSON report; when false, skip every success MQTT publish without changing the configured failure path;
 3. write the real transfer/total-completed-failed dataset/runtime summary or dry-run mode/planned-count/zero-completed/zero-failed/runtime summary to terminal/`.log`;
 4. when both `Mail` and `send_mail_on_success` are enabled, attempt best-effort real-success mail or the clearly marked dry-run report mail; when false, skip only that success email;
-5. execute the configured best-effort system action only for a real run. Dry run always logs/skips it.
+5. call the optional `before_system_action()` hook; an exception from it is logged and never blocks the action;
+6. execute the configured best-effort system action only for a real run. Dry run always logs/skips it.
 
 Writing the summary before mail guarantees the email's `.log` attachment/copy already contains the stable final summary. `runtime_seconds=None` remains supported for compatibility with direct internal/manual calls. MQTT failure during an attempted success publish remains fatal with code `10`. Success-mail exceptions are logged instead of masking completed replication; a real run still proceeds to its system action. `SendMailOnSuccess` and `SendMQTTOnSuccess` gate success only; the top-level failure helpers intentionally do not consult them.
 
@@ -1027,7 +1055,7 @@ Execution order:
 12. pass a caller-retained `ReplicationSummary` into replication so all per-pair outcomes survive even when a child raises before return;
 13. leave the agent context so identities/socket/process are cleaned before notifications;
 14. if `ReplicationSummary.has_missing_dataset_failure` is true, build one code-`8` `dataset_missing` error containing all recorded pairs/reasons instead of entering the success stage; depending on `ContinueOnMissingDataset`, the summary may represent the first failed pair only or failures accumulated while later pairs continued;
-15. otherwise capture the monotonic elapsed runtime and pass it into real successful completion handling;
+15. otherwise capture the monotonic elapsed runtime and pass it into real successful completion handling, with a nested `publish_live_success()` hook as `before_system_action`; it calls `live_monitor.finish("success", ...)` and `live_monitor.stop()` when live MQTT is enabled. A `SystemAction` such as `shutdown -P now` can end the process; previously the live result was only published after the action returned, so it was never sent and Home Assistant saw the running heartbeat disappear (triggering the "heartbeat lost" alert) instead of a success. `finish()`/`stop()` are idempotent, so the existing post-run calls remain safe;
 16. return `0` only when no fatal/completed-list failure exists.
 
 For any failure after dataset validation, the exception boundary passes the retained `ReplicationSummary` into final-summary logging, MQTT JSON failure reporting, and the dedicated failure email. If an in-progress failed attempt aborted before returning its transfer counter, the reported byte count is marked unavailable rather than overstated. Those reports remain failures whether continuation was disabled or enabled. For any failure while dry-run mode is active, it passes `dry_run=True` through final summary, MQTT failure reporting, and error mail, so the event remains distinguishable from real replication while still ignoring the success-notification switches. Expected file/config/parser errors during `load_app_config()` are first converted into a clear script/configuration `SyncerateError` with code `2`. Known and unexpected errors log diagnostics, capture/log the monotonic runtime before failure notifications, best-effort publish JSON failure status where applicable, and pass the same runtime into error mail. This ordering deliberately excludes the time needed to send the email itself and any later real-run `SystemAction`; that is the only way email can contain the same stable runtime already present in the `.log`.
@@ -1085,7 +1113,7 @@ This explicit flow is why modules do not need shared mutable runtime globals.
 - Creates `dist/README.md` with the standalone-delivery explanation, expected `dist/Syncerate` path, `./build-pyinstaller.sh` command, and source-vs-generated-binary warning.
 - Counts final top-level `dist/` entries and fails unless there are exactly two: `dist/Syncerate` and `dist/README.md`; it rejects any unexpected third entry and rechecks both expected files.
 - Uses an exit trap to remove the generated `.build/` directory on success or failure.
-- Runs the final executable with `--version`, derives the expected program name from `basename dist/Syncerate`, and checks for exactly `Syncerate 0.4.54`, then runs `--help`; a broken/incomplete frozen application therefore fails the build script without falsely expecting the source filename `Syncerate.py`.
+- Runs the final executable with `--version`, derives the expected program name from `basename dist/Syncerate`, and checks for exactly `Syncerate 0.4.56`, then runs `--help`; a broken/incomplete frozen application therefore fails the build script without falsely expecting the source filename `Syncerate.py`.
 
 ### `requirements-build.txt`
 
@@ -1117,7 +1145,7 @@ The packaged `tests/` directory uses only Python `unittest` plus Syncerate's exi
 - `load_text()`: writes temporary TOML text and returns the validated `AppConfig`.
 - `test_shipped_example_config_loads()`: verifies the shipped TOML example parses and validates.
 - `test_shipped_example_contains_every_supported_config_option()`: compares the example's tables/keys exactly with `CONFIG_OPTION_LOCATIONS`, currently locking all 38 supported settings into the example.
-- `test_loader_option_accesses_match_documented_schema()`: AST-audits `load_app_config()` helper calls and requires every actually accessed option to match the same 31-key schema, closing the gap between code and example.
+- `test_loader_option_accesses_match_documented_schema()`: AST-audits `load_app_config()` helper calls and requires every actually accessed option to match the same 38-key schema, closing the gap between code and example.
 - `test_valid_minimal_config_loads()`: verifies required minimal TOML plus documented defaults.
 - `test_continue_on_missing_dataset_defaults_false_and_requires_toml_boolean()`: locks safe default false and native-Boolean validation for `[runtime].ContinueOnMissingDataset`.
 - `test_runtime_policy_options_reject_old_syncoid_table_location()`: verifies the four moved runtime-policy options fail clearly if an older config leaves them under `[syncoid]`.
@@ -1170,6 +1198,38 @@ Covers the runtime-aware email summary header, compatibility JSON warning-summar
 
 Static tests verify the checked-in spec is one-file, explicitly collects Pexpect/Paho MQTT, pins build inputs, and keeps the build wrapper's clean-build, exactly-two-file `dist/`, Git-ignore, and frozen-CLI verification safeguards.
 
+### `tests/test_privacy_hygiene.py` — `PrivacyHygieneTests`
+
+Local-only privacy regressions for the distributed tree. They read project files and never open a network connection, and on failure they name only the affected file, never the offending value.
+
+- `project_files()`: yields every project file except generated or never-distributed directories (`.git`, `.build`, `build`, caches, virtual environments and `dist/`), so the scan covers what is shipped as source.
+- `text_files()`: yields readable UTF-8 text files by known suffix (including extension-less files such as the dataset-list examples and the Home Assistant automation example); undecodable files are skipped rather than crashing the scan.
+- `png_chunk_types()`: walks the PNG chunk structure directly, without an imaging dependency, so the metadata check works anywhere the suite runs.
+- `test_only_documentation_or_loopback_ipv4_addresses_are_used()`: fails when any text file contains an IPv4 address outside loopback and the documentation-reserved ranges `192.0.2.0/24`, `198.51.100.0/24` and `203.0.113.0/24`. This prevents real LAN/WAN addresses copied from logs or terminal output from re-entering tests, examples or documentation.
+- `test_site_layout_has_no_hardcoded_verification_token()`: requires every site-verification `<meta>` tag in the GitHub Pages layout to take its value from a Liquid variable instead of a literal account token.
+- `test_png_images_carry_no_metadata_chunks()`: rejects `tEXt`, `zTXt`, `iTXt`, `eXIf`, `iCCP` and `tIME` chunks, which can carry device/display model, operating system, software, author or capture-time information.
+- `test_internal_verification_reports_are_not_distributed()`: ensures internal release-verification records are not part of the project tree.
+- `test_gitignore_covers_secrets_environment_files_and_reports()`: checks that `.gitignore` still contains the core secret, environment, real-config, runtime, archive, virtual-environment and report rules while keeping the example TOML explicitly allowed.
+
+### `tests/test_review_regressions.py`
+
+Regressions for the defects confirmed by the 0.4.56 review. Each fails on 0.4.55 (except the safety checks noted below) and passes on 0.4.56.
+
+- `connected_monitor()`: builds a `LiveBackupMonitor` with a fake connected client so published payloads can be inspected without a broker.
+- `LiveMonitorCounterTests.status_reports()`: extracts the status payloads published by a monitor.
+- `LiveMonitorCounterTests.test_in_progress_pair_is_not_counted_as_failed()` / `test_failed_and_completed_stages_keep_exact_counts()`: the live failed count ignores the running pair but keeps real failures.
+- `LiveMonitorCounterTests.test_stop_is_idempotent()`: a second `stop()` is a no-op.
+- `LiveResultBeforeSystemActionTests.test_hook_runs_after_notifications_and_before_system_action()` / `test_hook_failure_never_blocks_system_action()`: hook ordering and isolation in `successfull_run()`; nested `broken_hook()` raises on purpose.
+- `LiveResultBeforeSystemActionTests.test_main_publishes_live_success_before_system_action()`: real `main()` with a temporary TOML; nested `fake_runs()` simulates one completed pair, `fake_system_action()` records the monitor state when the action starts, and `RecordingMonitor` (`__init__()`, `start()`) captures the monitor with a fake client.
+- `HomeAssistantDiscoveryTests.test_default_entity_ids_are_valid_for_hyphenated_config_names()` / `test_slug_rules()`: every `default_entity_id` matches Home Assistant's entity-ID rule and is unique.
+- `ChildOutputRobustnessTests.run_child()`: runs `ssh_command()` against a short real child script.
+- `ChildOutputRobustnessTests.test_non_utf8_output_does_not_abort_the_run()`: invalid UTF-8 output no longer raises.
+- Safety checks for the progress-refresh pattern (pass on both versions by design): `test_out_of_space_after_progress_refreshes_is_still_fatal()`, `test_split_crlf_after_progress_does_not_hide_missing_dataset()`, `test_password_prompt_after_progress_is_answered()`, `test_warning_after_progress_is_still_consumed_as_warning()`.
+- `ChildOutputRobustnessTests.test_progress_refreshes_do_not_accumulate_in_the_search_buffer()`: nested `recording_expect()` records `child.before` after every `expect()`; 3000 refreshes stay below 20 KB and byte accounting is unchanged.
+- `EncodingTests.test_log_files_are_written_as_utf8_regardless_of_locale()`: nested `recording_handler()` proves both file handlers request UTF-8.
+- `EncodingTests.test_failure_mail_is_sent_even_if_out_file_has_invalid_bytes()` / `test_byte_order_mark_is_removed_from_dataset_lists()`: tolerant mail reads and BOM/CRLF list parsing.
+- `SystemActionMailDelayTests.test_no_mail_delay_when_success_mail_is_disabled()` / `test_mail_delay_kept_when_success_mail_is_sent()`: the 120-second wait only follows a real success email.
+
 ### `tests/test_system_actions.py`
 
 - `ListHandler.__init__()` / `emit()`: tiny capture handler used to inspect action logs.
@@ -1188,13 +1248,14 @@ Static tests verify the checked-in spec is one-file, explicitly collects Pexpect
 - `README.md`: current user-facing installation/configuration/operation guide only. Release history belongs in `VERSIONING.md`.
 - `VERSIONING.md`: every created release and its code/behavior/documentation changes.
 - `Syncerate.spec`, `build-pyinstaller.sh`, and `requirements-build.txt`: reproducible one-file standalone build definition, wrapper, and pinned build inputs.
-- `dist/Syncerate`: Linux x86-64 PyInstaller executable rebuilt from the 0.4.54 source with pinned requirements; checked independently with `--version`, `--help`, a dry-run, a failing dataset preflight and a simulated transfer. It bundles Python, Pexpect and Paho; external Syncoid/ZFS/SSH/mail programs remain separate.
+- `dist/Syncerate`: Linux x86-64 PyInstaller executable rebuilt from the 0.4.56 source with pinned requirements; checked independently with `--version`, `--help`, a dry-run, a failing dataset preflight and a simulated transfer through a fake Syncoid child. It bundles Python, Pexpect and Paho; external Syncoid/ZFS/SSH/mail programs remain separate.
 - `dist/README.md`: tracked delivery-folder note explaining the expected standalone output and build command; it is the only non-executable file allowed in `dist/`.
-- `config/example-Syncerate.toml`: complete 31-option categorized TOML example kept synchronized exactly with `CONFIG_OPTION_LOCATIONS`.
-- `config/example-source-file` / `config/example-dest-file`: list syntax examples.
+- `config/example-Syncerate.toml`: complete 38-option categorized TOML example kept synchronized exactly with `CONFIG_OPTION_LOCATIONS`.
+- `config/example-source-file` / `config/example-dest-file`: list syntax examples using fictional pool and dataset names (`tank`, `backuppool`, `other-pool`).
 - Home Assistant YAML examples: legacy availability and JSON-status consumption examples.
-- `_layouts/default.html` / `_config.yaml`: GitHub Pages presentation files. Version 0.4.23 removed the unused jQuery 1.12.4 include because no project code uses it.
-- The two Home Assistant PNG screenshots are preserved reference/example assets even though the Python runtime does not import them.
+- `_layouts/default.html` / `_config.yaml`: GitHub Pages presentation files. Version 0.4.23 removed the unused jQuery 1.12.4 include because no project code uses it. The Google site-verification `<meta>` tag is emitted only when `google_site_verification` is set in the site configuration; no verification token is shipped.
+- The two Home Assistant PNG screenshots are preserved reference/example assets even though the Python runtime does not import them. They contain pixel data only; embedded colour-profile, XMP and other metadata chunks are stripped.
+- `.gitignore`: keeps real configurations, environment files, credentials and keys, runtime/state/lock/log files, databases and dumps, crash dumps, caches, virtual environments, generated binaries, distribution archives and internal audit/verification reports out of Git while explicitly allowing `config/example-Syncerate.toml` and `dist/README.md`.
 
 ## Exact test symbol index
 
@@ -1451,7 +1512,7 @@ phrases, so argparse terminal-width wrapping does not cause false failures.
 
 `parse_arguments()` also explains dry-run log/live-MQTT side effects and the limits of local planning in help. It still exposes only `--conf/-c`, `--dry-run`, `--help/-h`, and `--version`; argument parsing and runtime policies are unchanged. The README command table explains the build, installation, diagnostics and example ZFS/system commands. `cleanup_generated_build_dirs()` in the build script removes `.build/` through its EXIT trap, preventing staged build files from entering the delivery folder.
 
-`VERSIONING.md` remains the sole canonical version ledger, including the complete inherited history. `PACKAGE_MANIFEST.json` compares this release against the actual supplied archive using SHA-256, paths and Unix modes; its own content hash is excluded to avoid a circular hash. `VERIFICATION.md` records this release's measured results rather than inheriting claims from a previous build.
+`VERSIONING.md` remains the sole canonical version ledger, including the complete inherited history. Internal verification records (formerly `VERIFICATION.md` and `PACKAGE_MANIFEST.json`) are no longer distributed; `.gitignore` excludes them and similar audit/verification reports so they cannot be committed by accident.
 
 
 ## Paho 1.x and 2.x compatibility
@@ -1482,6 +1543,7 @@ These checks run against each selected real Paho installation. The loopback fixt
 - `PacketBroker.__init__()`: Create the isolated recorder, lock, handler and loopback listener needed to exercise actual installed Paho code.
 - `PacketBroker.__init__.Handler.read_exact()`: Read a complete frame fragment, raising EOFError on peer closure.
 - `PacketBroker.__init__.Handler.handle()`: Record publications and send real CONNACK/PUBACK/PINGRESP packets.
+- `PacketBroker.__init__.Server`: threading TCP server subclass with daemon threads and address reuse, so the loopback fixture never blocks test shutdown.
 - `PacketBroker.drop_clients()`: Force socket loss so the actual Paho client must reconnect.
 - `PacketBroker.snapshot()`: Copy received messages under the fixture lock for asynchronous assertions.
 - `PacketBroker.close()`: Close listener and clients, and join the owned listener thread.
