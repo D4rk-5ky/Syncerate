@@ -5,7 +5,7 @@ PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$PROJECT_ROOT"
 
 PYTHON_BIN="${PYTHON_BIN:-python3}"
-EXPECTED_VERSION="0.4.56"
+EXPECTED_VERSION="0.4.58"
 BUILD_ROOT="$PROJECT_ROOT/.build"
 WORK_DIR="$BUILD_ROOT/pyinstaller-work"
 STAGING_DIST="$BUILD_ROOT/pyinstaller-dist"
@@ -105,7 +105,7 @@ if [[ ! -f "$DIST_README" || -L "$DIST_README" ]]; then
     exit 1
 fi
 
-VERSION_OUTPUT="$($EXECUTABLE --version)"
+VERSION_OUTPUT="$("$EXECUTABLE" --version)"  # quoted: the project path may contain spaces
 EXPECTED_VERSION_OUTPUT="$(basename "$EXECUTABLE") $EXPECTED_VERSION"
 if [[ "$VERSION_OUTPUT" != "$EXPECTED_VERSION_OUTPUT" ]]; then
     echo "Unexpected standalone version output: $VERSION_OUTPUT" >&2

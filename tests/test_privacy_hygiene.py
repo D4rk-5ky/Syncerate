@@ -33,10 +33,22 @@ IPV4_PATTERN = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
 METADATA_CHUNKS = {b"tEXt", b"zTXt", b"iTXt", b"eXIf", b"iCCP", b"tIME"}
 
 
+def virtual_environment_dirs():
+    """Virtual environments inside the project, whatever they are named.
+
+    A venv is recognised by its pyvenv.cfg marker, so "venv with spaces" or
+    ".venv-3.13" is skipped as reliably as "venv"; it holds third-party code.
+    """
+    return {marker.parent for marker in PROJECT_ROOT.rglob("pyvenv.cfg")}
+
+
 def project_files():
+    venvs = virtual_environment_dirs()
     for path in sorted(PROJECT_ROOT.rglob("*")):
         relative = path.relative_to(PROJECT_ROOT)
         if any(part in SKIPPED_DIRS for part in relative.parts[:-1]):
+            continue
+        if any(venv in path.parents for venv in venvs):
             continue
         if path.is_file():
             yield path
@@ -76,6 +88,18 @@ class PrivacyHygieneTests(unittest.TestCase):
                     offenders.append(str(path.relative_to(PROJECT_ROOT)))
         # Report file names only, never the address itself.
         self.assertEqual(sorted(set(offenders)), [])
+
+    def test_virtual_environments_with_any_name_are_not_scanned(self):
+        venv = PROJECT_ROOT / "venv with spaces-privacy-test"
+        try:
+            (venv / "lib").mkdir(parents=True)
+            (venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+            (venv / "lib" / "third_party.py").write_text("ADDRESS = '10.1.2.3'\n", encoding="utf-8")
+            scanned = {str(p.relative_to(PROJECT_ROOT)) for p in project_files()}
+            self.assertFalse([p for p in scanned if p.startswith(venv.name)])
+        finally:
+            import shutil
+            shutil.rmtree(venv, ignore_errors=True)
 
     def test_site_layout_has_no_hardcoded_verification_token(self):
         layout = (PROJECT_ROOT / "_layouts" / "default.html").read_text(encoding="utf-8")

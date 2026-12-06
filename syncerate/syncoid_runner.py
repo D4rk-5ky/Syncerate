@@ -68,7 +68,11 @@ _MISSING_DATASET_FINISH_TIMEOUT_SECONDS = 5.0
 # snapshot/bookmark names: a missing snapshot is not a missing dataset/pool.
 _ZFS_NAME = r"'[^'@#\r\n]+'"
 _ZFS_MISSING_DATASET_OR_POOL_TEXT = (
-    r"[ \t]*(?:CRITICAL ERROR:[ \t]*(?:getzfsvalue[ \t]+[^\r\n]*?:[ \t]*)?)?"
+    # Syncoid prefixes vary by version: "CRITICAL ERROR:" (with an optional
+    # getzfsvalue context) and, in Syncoid 2.2.0, a plain "ERROR:" for a
+    # missing source dataset. The rest of the line must still be a definitive
+    # missing-dataset/pool diagnostic, so other "ERROR:" lines never match.
+    r"[ \t]*(?:(?:CRITICAL[ \t]+)?ERROR:[ \t]*(?:getzfsvalue[ \t]+[^\r\n]*?:[ \t]*)?)?"
     r"(?:"
     r"cannot (?:open|import) " + _ZFS_NAME
     + r": (?:dataset does not exist|no such pool(?: available| or dataset)?)"
@@ -958,6 +962,12 @@ def format_dry_run_report(
     )
     failure_mail = app_config.mail_enabled
     failure_mqtt = app_config.use_mqtt or app_config.mqtt_json_status
+    template_parts = shlex.split(app_config.syncoid_command)
+    executable = find_syncoid_executable(template_parts)
+    executable_text = (
+        executable if executable is not None
+        else f"NOT FOUND - a real run would fail. {missing_syncoid_message(template_parts[0])}"
+    )
 
     lines = [
         "Dry run report",
@@ -970,6 +980,8 @@ def format_dry_run_report(
         f"Success MQTT report  :   {'enabled' if success_mqtt else 'disabled'}",
         f"Failure email        :   {'enabled' if failure_mail else 'disabled'}",
         f"Failure MQTT         :   {'enabled' if failure_mqtt else 'disabled'}",
+        f"Syncoid executable   :   {executable_text}",
+        *(f"WARNING              :   {warning}" for warning in shared_source_warnings(app_config, dataset_pairs)),
         "",
         "Planned Syncoid commands:",
     ]
@@ -990,6 +1002,92 @@ def format_dry_run_report(
         )
 
     return "\n".join(lines)
+
+
+def _syncoid_identifier(command: Sequence[str]) -> Optional[str]:
+    """Return the last ``--identifier`` value in a Syncoid argv, if any."""
+
+    identifier: Optional[str] = None
+    for index, argument in enumerate(command):
+        if argument == "--identifier" and index + 1 < len(command):
+            identifier = command[index + 1]
+        elif argument.startswith("--identifier="):
+            identifier = argument.split("=", 1)[1]
+    return identifier
+
+
+def shared_source_warnings(
+    app_config: AppConfig, dataset_pairs: Sequence[DatasetPair]
+) -> list[str]:
+    """Warn when one source is replicated to several destinations unsafely.
+
+    Syncoid names its sync snapshot ``syncoid_<host>_<time to the second>``
+    and prunes older ones of the same name pattern. Two pairs with the same
+    source therefore collide when they start within one second ("dataset
+    already exists"), and each run deletes the other destination's incremental
+    base. A distinct ``--identifier`` per destination, or ``--no-sync-snap``,
+    avoids both. Found by the 0.4.57 sandbox run; reported, not enforced, so
+    existing configurations keep working.
+    """
+
+    by_source: dict[str, list[tuple[DatasetPair, list[str]]]] = {}
+    for pair in dataset_pairs:
+        command = build_syncoid_command(
+            app_config.syncoid_command, pair.source, pair.destination, pair.extra_arguments
+        )
+        by_source.setdefault(pair.source, []).append((pair, command))
+
+    warnings = []
+    for source, entries in by_source.items():
+        if len(entries) < 2:
+            continue
+        uses_sync_snapshots = [e for e in entries if "--no-sync-snap" not in e[1]]
+        identifiers = [_syncoid_identifier(command) for _, command in uses_sync_snapshots]
+        if len(uses_sync_snapshots) < 2 or (
+            None not in identifiers and len(set(identifiers)) == len(identifiers)
+        ):
+            continue
+        destinations = ", ".join(pair.destination for pair, _ in entries)
+        warnings.append(
+            f"Source {source} is replicated to {len(entries)} destinations ({destinations}) "
+            "without a distinct --identifier for each. Syncoid's sync snapshots can then "
+            "collide (\"dataset already exists\") and each run can delete the other "
+            "destination's incremental base. Add a different --identifier=NAME to each of "
+            "these destination lines (for example \"backup/data: --identifier=offsite\"), "
+            "or use --no-sync-snap with Sanoid-managed snapshots."
+        )
+    return warnings
+
+
+def find_syncoid_executable(
+    command: Sequence[str], environment: Optional[dict[str, str]] = None
+) -> Optional[str]:
+    """Return the executable that would run for ``command[0]``, or None.
+
+    Uses the same PATH the child will receive. Scheduled jobs often run with a
+    short PATH (cron uses /usr/bin:/bin), while packaged Syncoid lives in
+    /usr/sbin, so a bare "syncoid" can be missing there.
+    """
+
+    if not command:
+        return None
+    program = command[0]
+    if "/" in program:
+        return program if os.path.isfile(program) and os.access(program, os.X_OK) else None
+    search_path = (environment or os.environ).get("PATH", os.defpath)
+    return shutil.which(program, path=search_path)
+
+
+def missing_syncoid_message(program: str, environment: Optional[dict[str, str]] = None) -> str:
+    """Explain an unavailable Syncoid executable and how to fix it."""
+
+    search_path = (environment or os.environ).get("PATH", os.defpath)
+    return (
+        f"The Syncoid executable {program!r} from SyncoidCommand was not found or is not "
+        f"executable (PATH={search_path}). Scheduled jobs such as cron often use a shorter "
+        "PATH than an interactive shell; use the absolute path in SyncoidCommand, for "
+        "example /usr/sbin/syncoid."
+    )
 
 
 def effective_user_name() -> str:
@@ -1056,16 +1154,22 @@ def ssh_command(
             for line in ["", "----------", ""]:
                 output_file.write(line + "\n")
 
-    child = pexpect.spawn(
-        syncoid_command[0],
-        syncoid_command[1:],
-        timeout=None,
-        encoding="utf-8",
-        # Syncoid relays SSH banners, remote shell and ZFS text that is not
-        # guaranteed to be UTF-8. One undecodable byte must not abort the run.
-        codec_errors="replace",
-        env=process_env,
-    )
+    try:
+        child = pexpect.spawn(
+            syncoid_command[0],
+            syncoid_command[1:],
+            timeout=None,
+            encoding="utf-8",
+            # Syncoid relays SSH banners, remote shell and ZFS text that is not
+            # guaranteed to be UTF-8. One undecodable byte must not abort the run.
+            codec_errors="replace",
+            env=process_env,
+        )
+    except pexpect.ExceptionPexpect as exc:
+        # Previously an unhandled traceback ("Unhandled script error").
+        message = missing_syncoid_message(syncoid_command[0], process_env)
+        logger.error("%s", message)
+        raise SyncerateError(message, EXIT_SCRIPT_ERROR, kind="script") from exc
 
     # Read-only observation sees bytes while expect() is waiting for an error
     # or EOF. It neither consumes matches nor introduces a timeout. logfile_read

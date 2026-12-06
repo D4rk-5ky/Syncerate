@@ -32,6 +32,7 @@ from .syncoid_runner import (
     private_ssh_agent,
     resolve_password,
     run_replications,
+    shared_source_warnings,
 )
 from .system_actions import SystemAction
 
@@ -301,6 +302,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         log_startup_configuration(app_config, run_context, logger)
         dataset_pairs = load_dataset_pairs(app_config, logger)
+        for warning in shared_source_warnings(app_config, dataset_pairs):
+            logger.warning("%s", warning)
         # Keep this object across runner exceptions so the failure email can
         # report completed, failed and untouched dataset pairs accurately.
         replication_summary = ReplicationSummary(total_datasets=len(dataset_pairs))

@@ -2,7 +2,7 @@
 
 Syncerate processes each matching source and destination ZFS dataset pair listed in two text files. Dataset pairs run sequentially, and optional retry handling can repeat an individual pair when a Broken Pipe occurs.
 
-Current version: `0.4.56`
+Current version: `0.4.58`
 
 ## ⚠️ Disclaimer / Liability
 
@@ -95,7 +95,7 @@ Release builds can include a single-file executable at `dist/Syncerate`. The exe
 
 The executable does not bundle external operating-system programs. `syncoid`/Sanoid, OpenSSH, ZFS commands, and the optional local `mail` command must still exist on the target system when the corresponding Syncerate features use them. Configuration files and source/destination list files also remain external so they can be edited normally.
 
-The included `dist/Syncerate` is built from this release and reports `Syncerate 0.4.56`. It is a Linux x86-64 build; use the Python source or rebuild locally if your system is incompatible. Verify its version with `./dist/Syncerate --version` before scheduling it.
+The included `dist/Syncerate` is built from this release and reports `Syncerate 0.4.58`. It is a Linux x86-64 build; use the Python source or rebuild locally if your system is incompatible. Verify its version with `./dist/Syncerate --version` before scheduling it.
 
 PyInstaller output is platform-specific. A Linux x86-64 build is for compatible Linux x86-64 systems; build separately on Linux ARM/Raspberry Pi, Windows, or macOS for those platforms. PyInstaller is not a cross-compiler. Syncerate itself uses POSIX locking, PTYs and Unix account lookup; its supported runtime is Linux with ZFS. Rebuilding on Windows does not make those dependencies available.
 
@@ -171,7 +171,7 @@ Syncerate has four application flags. `--conf`/`-c` selects the required setting
 | `-c FILE`, `--conf FILE` | Yes for normal and dry runs | Selects the required Syncerate TOML configuration file. There is no implicit/default config path. Relative paths are resolved from the current working directory. Every run takes a non-blocking, exclusive per-file `flock` before starting work. |
 | `--dry-run` | No | Still acquires the same per-TOML lock as a real run. Forces dry-run on even when `[runtime].DryRun = false` in the selected settings file. It never forces a configured dry run off. The dry-run behavior validates configuration/dataset pairing, reports every exact planned Syncoid command, follows the normal success-notification controls, and does not start Syncoid, request credentials, start the private ssh-agent, or execute `SystemAction`. |
 | `-h`, `--help` | No | Prints the complete command syntax, flag descriptions, and examples, then exits with argparse's normal success status. It does not load the configuration, create logs, read dataset lists, request credentials, or start Syncoid. |
-| `--version` | No | Prints `<program-name> 0.4.56` for the 0.4.56 source entry point and for a standalone executable rebuilt from this release. The program name reflects the entry point used. The bundled Linux x86-64 `dist/Syncerate` reports 0.4.56. The flag exits without starting a replication run. |
+| `--version` | No | Prints `<program-name> 0.4.58` for the 0.4.58 source entry point and for a standalone executable rebuilt from this release. The program name reflects the entry point used. The bundled Linux x86-64 `dist/Syncerate` reports 0.4.58. The flag exits without starting a replication run. |
 
 ### `--conf FILE` / `-c FILE`
 
@@ -234,7 +234,7 @@ Use this to see the executable's current syntax and examples. No `--conf` argume
 ./dist/Syncerate --version
 ```
 
-No `--conf` argument is needed when requesting the version. The displayed executable name intentionally follows the actual entry point, so source and PyInstaller builds do not have to pretend to have the same filename. Both source and included standalone executable report version `0.4.56`.
+No `--conf` argument is needed when requesting the version. The displayed executable name intentionally follows the actual entry point, so source and PyInstaller builds do not have to pretend to have the same filename. Both source and included standalone executable report version `0.4.58`.
 
 Run the packaged regression suite after installation or modification with:
 
@@ -243,6 +243,17 @@ python3 -m unittest discover -s tests -v
 ```
 
 The suite uses Python's standard `unittest` framework and the same `pexpect` dependency required by Syncerate. It uses fake child processes and does not run real ZFS replication. The MQTT compatibility tests additionally open an isolated localhost packet fixture; no external broker is contacted.
+
+### Sandbox end-to-end tests (real ZFS, Sanoid/Syncoid and SSH)
+
+`tests/sandbox/` contains a second, optional suite that runs the real CLI and the standalone executable against real ZFS pools, Sanoid/Syncoid and a private OpenSSH server on `127.0.0.1`. It covers local and remote replication, every SSH authentication path, real ZFS failure messages (missing datasets, out of space), dropped SSH connections, locking, dry run, `SystemAction`, mail, MQTT and live MQTT. **It changes the system it runs on** (pools, an SSH daemon, a test account), so run it only in a disposable VM or container:
+
+```bash
+sudo SYNCERATE_SANDBOX_CONFIRM=yes tests/sandbox/run_sandbox_tests.sh --install   # Python source
+sudo SYNCERATE_SANDBOX_CONFIRM=yes tests/sandbox/run_sandbox_tests.sh --binary    # dist/Syncerate
+```
+
+It uses kernel ZFS when available and otherwise userspace `zfs-fuse`. The normal command above does not run it (the folder has no `__init__.py`), and the sandbox tests skip themselves unless the sandbox is set up. See `tests/sandbox/README.md` for what is created, what is covered and the limits.
 
 ## Source dataset list
 
@@ -333,6 +344,22 @@ backupuser@192.0.2.20:backuppool/Example-Media: --recvoptions="o compression=zst
 ```
 
 The text after the separator is parsed with `shlex` as command arguments and appended to the Syncoid command for that dataset pair only. Because only the first `: ` separator is consumed, quoted argument values may themselves contain `: ` text without changing the destination dataset.
+
+### One source to several destinations
+
+To replicate the same source dataset to more than one destination, give each destination its own Syncoid `--identifier`:
+
+```text
+tank/data
+tank/data
+```
+
+```text
+backuppool/data: --identifier=local
+offsite/data: --identifier=offsite
+```
+
+Without it, Syncoid uses the same sync-snapshot name for both destinations (time to the second): if the second pair starts within one second of the first, it fails with `dataset already exists`, and each run prunes the other destination's incremental base so a later run fails. Syncerate logs a warning at startup, and the dry-run report shows it, when the same source appears in several pairs without a distinct `--identifier` (unless `--no-sync-snap` is used). It is a warning, not an error, so existing configurations keep running.
 
 ## Configuration file
 
@@ -427,7 +454,7 @@ BrokenPipeRetryWaitSeconds = 10
 | `[backup]` | `BackupComment` | No | Optional description included in logs and email. TOML basic or multiline strings are supported. |
 | `[syncoid]` | `SourceListPath` | Yes | Path to the source dataset list. Relative paths are resolved from the current working directory. |
 | `[syncoid]` | `DestListPath` | Yes | Path to the destination dataset list. |
-| `[syncoid]` | `SyncoidCommand` | Yes | Non-empty Syncoid command template containing exactly one `SourceDataSet` and one `DestDataSet` placeholder. |
+| `[syncoid]` | `SyncoidCommand` | Yes | Non-empty Syncoid command template containing exactly one `SourceDataSet` and one `DestDataSet` placeholder. For scheduled runs prefer the absolute path (for example `/usr/sbin/syncoid`): cron uses `PATH=/usr/bin:/bin`, which does not contain the packaged Syncoid. A Syncoid that cannot be found ends the run with exit `2` and a message naming the PATH that was searched; a dry run reports whether the executable was found. |
 | `[runtime]` | `ContinueWithoutResume` | No | Boolean; defaults to `true`. Logs Syncoid's specific resume-unavailable warning and continues; `false` stops with exit `4`. |
 | `[runtime]` | `RetryBrokenPipe` | No | Boolean; defaults to `false`. Enables dataset-level ordinary Broken Pipe retries. |
 | `[runtime]` | `BrokenPipeRetryCount` | No | Non-negative integer; defaults to `1`. Number of retries after the initial affected attempt. |
@@ -1201,7 +1228,7 @@ When one of these errors is detected, Syncerate captures the ZFS error and surro
 
 Before restarting a failed replication, investigate available destination pool/dataset space, quotas and reservations with `zpool list` and `zfs list -o name,used,avail,quota,refquota`. Make sufficient space available safely and verify any resumable receive state. Do not delete snapshots or reset an interrupted receive without understanding the recovery consequences.
 
-The missing-data exception requires specific runtime evidence. It recognizes complete English OpenZFS missing dataset/pool diagnostics from open/import operations, missing destination parents/pools during create operations, and explicit missing destinations reported by receive operations. Syncoid's `CRITICAL ERROR:` and property-query wrappers are supported. It also recognizes the exact disappeared-dataset skip warning, because Syncoid can emit that message without setting a nonzero exit code.
+The missing-data exception requires specific runtime evidence. It recognizes complete English OpenZFS missing dataset/pool diagnostics from open/import operations, missing destination parents/pools during create operations, and explicit missing destinations reported by receive operations. Syncoid's `CRITICAL ERROR:` and property-query wrappers are supported, as is the plain `ERROR:` prefix that Syncoid 2.2.0 (the version packaged in Ubuntu 24.04 and Debian 12) uses for a missing source dataset. It also recognizes the exact disappeared-dataset skip warning, because Syncoid can emit that message without setting a nonzero exit code.
 
 Generic “no datasets found” text, generic skip warnings, missing snapshots/bookmarks, and arbitrary text containing “does not exist” do **not** qualify. A recognized missing-data message does not suppress later authentication/connection errors or unrelated exits outside `0`, `1`, and `2` while Syncoid is still exiting normally. The one exception is the deliberate 5-second cleanup guard after a definitive non-warning missing-data diagnostic: if that already-failed Syncoid process does not exit, Syncerate terminates only that attempt so it cannot block every later dataset. Unknown/localized messages retain normal process-exit handling instead of being guessed as missing data.
 
@@ -1263,6 +1290,8 @@ A dry-run JSON success is a planning report, so exclude `dry_run: true` reports 
 | `python3 -m unittest tests.test_mqtt_compatibility -v` | Check callback compatibility and every MQTT publisher using the installed Paho against a localhost fixture. If optional Paho is absent, only its three network tests are skipped. |
 | `python3 -m unittest tests.test_privacy_hygiene -v` | Check that tracked text files use only documentation-reserved or loopback IP addresses, images carry no metadata, the GitHub Pages layout has no hardcoded verification token, and `.gitignore` still protects secrets and local files. Reads local files only. |
 | `python3 -m unittest tests.test_review_regressions -v` | Check the 0.4.56 review fixes: live counters for in-progress pairs, live result published before `SystemAction`, valid Home Assistant `default_entity_id`s, tolerance of non-UTF-8 child output and BOM-prefixed lists, UTF-8 log files, bounded progress buffering, and the success-mail delay rule. Uses short local child processes only. |
+| `python3 -m unittest tests.test_sandbox_findings -v` | Check the 0.4.57 sandbox-audit fixes without ZFS: the one-source-to-several-destinations warning, Syncoid 2.2.0's `ERROR:`-prefixed missing source is a missing-dataset failure (and unrelated `ERROR:` lines are not), and a Syncoid executable that is not on PATH gives a clear error and a dry-run warning. |
+| `sudo SYNCERATE_SANDBOX_CONFIRM=yes tests/sandbox/run_sandbox_tests.sh` | Optional end-to-end suite against real ZFS pools, Sanoid/Syncoid and OpenSSH; disposable machines only (see `tests/sandbox/README.md`). |
 | `sudo zfs create tank/Syncerate-Test` / `sudo touch /tank/Syncerate-Test/testfile` | Create the disposable test dataset and its test file for the first-run example. |
 | `sudo zfs list` / `sudo zfs list -t snapshot` | Inspect datasets and snapshots after testing. |
 | `zpool list` / `zfs list -o name,used,avail,quota,refquota` | Inspect capacity, available space and quotas after an out-of-space failure. |

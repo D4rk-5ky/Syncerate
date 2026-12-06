@@ -16,6 +16,33 @@ The patch number rolls over as follows:
 
 It must never become `0.0.100`.
 
+## 0.4.58 — 2026-12-06
+
+Previous version: `0.4.57`.
+
+Fix for building and testing from a project folder whose path contains spaces (for example `~/Source/3 - my copy/Syncerate`). No application behaviour, configuration option, command-line flag or exit code changed.
+
+- Bug fix: `build-pyinstaller.sh` ran the freshly built executable for its `--version` check as an unquoted `$EXECUTABLE`, so a project path with spaces was split into words and the build ended with `No such file or directory` after PyInstaller had already succeeded. The executable is now quoted. A ShellCheck run (0.9.0) found no other quoting problems; ShellCheck does not report an unquoted variable used as the command name, so a dedicated test now checks every shell script for that.
+- Tests: `tests/test_packaging.py` now also runs the build wrapper (with its fake PyInstaller) from a folder whose path contains spaces, asserts the quoted version check, and statically rejects `$VAR ...` / `$($VAR ...)` command words in every shell script.
+- Test fix: the privacy test skipped only virtual environments named `venv`/`.venv`, so a venv with another name inside the project (such as `venv with spaces`) had its third-party packages scanned and failed the test. Virtual environments are now recognised by their `pyvenv.cfg` marker, with a regression test.
+- Sandbox: the fake `mail` command used the Python interpreter path as its `#!` line, which cannot contain spaces; it is now a small `/bin/sh` launcher that quotes the path. Configuration, lists and logs can be placed in a sub-folder, and a new scenario runs Syncerate with its TOML, dataset lists and `LogDestination` in a folder with spaces (35 scenarios). `SYNCERATE_SANDBOX_DIR` itself must not contain whitespace (it is written into `sshd_config`); both scripts now say so clearly. Teardown waits for a zfs-fuse daemon it started to exit, and setup waits out a daemon that is still shutting down, so an immediate teardown-then-setup no longer fails with "ZFS is not responding".
+- Verified from a folder named like the reported one, with the virtual environment inside it: the real PyInstaller build succeeds, all 227 normal tests pass, and all 35 sandbox scenarios pass with both the Python source and that executable.
+- Version: advanced source, build-script expectation and packaging-test expectation by exactly 0.0.1 to `0.4.58`, and rebuilt `dist/Syncerate`.
+
+## 0.4.57 — 2026-12-06
+
+Previous version: `0.4.56`.
+
+Sandbox audit release: Syncerate was run end-to-end against real ZFS pools, Sanoid/Syncoid 2.2.0 and a real OpenSSH server. No configuration option, command-line flag, exit-code meaning or safety policy changed.
+
+- Bug fix: Syncoid 2.2.0 (the version packaged in Ubuntu 24.04 and Debian 12) reports a missing source dataset as `ERROR: cannot open '...': dataset does not exist`. Only the `CRITICAL ERROR:` prefix was recognized, so a missing source ended as an unknown Syncoid crash (exit 2) instead of exit 8, the failure was not listed as a missing dataset, and `ContinueOnMissingDataset = true` was ignored (later pairs never ran). The plain `ERROR:` prefix is now accepted; the rest of the line must still be a definitive missing-dataset/pool diagnostic.
+- Bug fix: when the Syncoid executable could not be started (for example `syncoid` under cron's `PATH=/usr/bin:/bin`, which lacks `/usr/sbin`), the run ended with "Unhandled script error" and a Python traceback. It now ends with exit 2 and a clear message naming the searched PATH and the absolute-path fix. The dry-run report shows whether the Syncoid executable was found (informational; the dry run itself still succeeds).
+- New warning: replicating one source dataset to several destinations without a distinct Syncoid `--identifier` per destination failed on real ZFS (sync snapshot names collide within one second: `dataset already exists`; and each run pruned the other destination's incremental base). Syncerate now logs a warning at startup and shows it in the dry-run report, unless distinct identifiers or `--no-sync-snap` are used. It is a warning, not an error, so existing configurations keep running. README documents the per-destination `--identifier` fix.
+- Tests: added `tests/sandbox/` with an optional end-to-end suite (34 scenarios) and the environment script that creates two (plus one small) file-backed ZFS pools, Sanoid/Syncoid and a private sshd on 127.0.0.1; it uses kernel ZFS when available and otherwise zfs-fuse. All 34 pass with both the Python source and the rebuilt executable. Teardown retries busy pools and always completes the remaining cleanup. The normal `python3 -m unittest discover -s tests` suite does not discover it, and the tests skip themselves unless the sandbox is set up.
+- Tests: added `tests/test_sandbox_findings.py` (8 tests) and two exact Syncoid 2.2.0 messages to `tests/test_syncoid_runner.py`, so all three findings are also covered in the normal suite without ZFS.
+- Documentation: README (sandbox suite, absolute `SyncoidCommand` path for scheduled runs, Syncoid 2.2.0 message format, test command table), `tests/sandbox/README.md`, `commented_code_map.md` (new functions, the widened pattern, every sandbox script and function) and this file.
+- Version: advanced source, build-script expectation and packaging-test expectation by exactly 0.0.1 to `0.4.57`, and rebuilt the Linux x86-64 standalone `dist/Syncerate` from this source with the pinned build requirements.
+
 ## 0.4.56 — 2026-12-06
 
 Previous version: `0.4.55`.
