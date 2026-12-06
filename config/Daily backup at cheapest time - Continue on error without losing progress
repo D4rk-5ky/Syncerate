@@ -25,12 +25,12 @@ triggers:
   - trigger: mqtt
     id: cleanup_status
     options:
-      topic: homeassistant/CleanUpInSyncoidSnapshots/Backup-Host/status
+      topic: homeassistant/Example-Snapshot-Cleanup/Backup-Host/status
 
   - trigger: mqtt
     id: snapshot_status
     options:
-      topic: homeassistant/SnapBeforeWatchTower/Backup-Host/status
+      topic: homeassistant/Example-Pre-Update-Snapshot/Backup-Host/status
 
 conditions: []
 

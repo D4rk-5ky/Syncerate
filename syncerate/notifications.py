@@ -165,11 +165,11 @@ def MailTo(
         if not logging_enabled:
             return ""
         assert error_file is not None
-        with open(error_file, "r", encoding="utf-8") as opened_error:
+        with open(error_file, "r", encoding="utf-8", errors="replace") as opened_error:
             contents = opened_error.read()
         body = "----------\n\n.err file\n\n----------\n\n" + contents + "\n\n"
         if output_file is not None and os.path.isfile(output_file):
-            with open(output_file, "r", encoding="utf-8") as opened_output:
+            with open(output_file, "r", encoding="utf-8", errors="replace") as opened_output:
                 body += "----------\n\n.out file\n" + opened_output.read()
         return body
 
@@ -255,7 +255,7 @@ def MailTo(
             )
             attachment_files = [log_file, output_file]
 
-            with open(log_file, "r", encoding="utf-8") as opened_log:
+            with open(log_file, "r", encoding="utf-8", errors="replace") as opened_log:
                 log_contents = opened_log.read()
 
             body = (

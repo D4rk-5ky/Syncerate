@@ -4,7 +4,7 @@ import logging
 import time
 import os
 import uuid
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 from .cli import parse_arguments
 from .config import load_app_config
@@ -112,8 +112,14 @@ def successfull_run(
     dry_run: bool = False,
     dry_run_report: str = "",
     dry_run_dataset_pairs: Optional[list[DatasetPair]] = None,
+    before_system_action: Optional[Callable[[], None]] = None,
 ) -> None:
-    """Run success-stage notifications and the optional system action."""
+    """Run success-stage notifications and the optional system action.
+
+    ``before_system_action`` runs after every success notification and before
+    the optional SystemAction. main() uses it to publish the live MQTT result,
+    because a SystemAction such as ``shutdown -P now`` may end this process.
+    """
 
     if replication_summary is None:
         replication_summary = ReplicationSummary()
@@ -241,6 +247,13 @@ def successfull_run(
     elif app_config.mail_enabled:
         logger.info("Success email is disabled by SendMailOnSuccess")
 
+    if before_system_action is not None:
+        try:
+            before_system_action()
+        except Exception:
+            # Optional reporting must never prevent the configured action.
+            logger.exception("Pre-SystemAction reporting failed; continuing")
+
     if app_config.system_action_enabled:
         if dry_run:
             logger.info(
@@ -344,12 +357,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
 
         runtime_seconds = time.monotonic() - started_at
+
+        def publish_live_success() -> None:
+            # Report success and flush the live MQTT client before
+            # SystemAction, which may shut the host down. finish() and stop()
+            # are idempotent, so the calls after successfull_run() stay safe.
+            if live_monitor is not None:
+                live_monitor.finish("success", EXIT_OK, summary=replication_summary)
+                live_monitor.stop()
+
         successfull_run(
             app_config,
             run_context,
             logger,
             replication_summary,
             runtime_seconds=runtime_seconds,
+            before_system_action=publish_live_success,
         )
         if live_monitor is not None:
             live_monitor.finish("success", EXIT_OK, summary=replication_summary)

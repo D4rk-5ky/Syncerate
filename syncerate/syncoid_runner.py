@@ -634,6 +634,7 @@ def add_identity_to_private_agent(
         ],
         timeout=30,
         encoding="utf-8",
+        codec_errors="replace",
         env=session.environment,
     )
 
@@ -1060,6 +1061,9 @@ def ssh_command(
         syncoid_command[1:],
         timeout=None,
         encoding="utf-8",
+        # Syncoid relays SSH banners, remote shell and ZFS text that is not
+        # guaranteed to be UTF-8. One undecodable byte must not abort the run.
+        codec_errors="replace",
         env=process_env,
     )
 
@@ -1090,9 +1094,19 @@ def ssh_command(
     PATTERN_PASSWORD = 12
     PATTERN_ZFS_OUT_OF_SPACE = 13
     PATTERN_MISSING_DATASET_FINISH_TIMEOUT = 14
+    PATTERN_PROGRESS_REFRESH = 15
 
     # Match a warning prefix before any prompt/error on the same line, then
     # consume that entire line. Warnings cannot be mistaken for nested errors.
+    #
+    # PATTERN_PROGRESS_REFRESH consumes text up to a lone carriage return that
+    # is followed by more output (pv/mbuffer redraws). Without it, pexpect
+    # keeps every unmatched progress refresh in its buffer and re-scans the
+    # whole buffer on each read, so CPU use grows with transfer duration.
+    # It is listed last: any other pattern starting at or before the same
+    # position wins, and none of the other patterns can span a lone CR.
+    # "\r\n" line endings are never consumed by it. The raw .out logfile and
+    # the transfer byte counter still receive all output unchanged.
     patterns = [
         r"(?im)(?:^|[\r\n])[ \t]*(?:WARN|WARNING)(?=[ \t:\r\n]):?",
         "Are you sure you want to continue connecting",
@@ -1109,6 +1123,7 @@ def ssh_command(
         r"(?im)(?:^|[\r\n])[^\r\n]*\bpassword:\s*$",
         r"(?im)(?:^|[\r\n])" + _ZFS_OUT_OF_SPACE_TEXT + r"(?=[\r\n])",
         pexpect.TIMEOUT,
+        r"\r(?=[^\r\n])",
     ]
 
     max_pattern_executions = 5
@@ -1144,6 +1159,10 @@ def ssh_command(
             logger.error("")
             repeated_pattern = True
             break
+
+        if index == PATTERN_PROGRESS_REFRESH:
+            # Already observed by the .out logfile and transfer counter.
+            continue
 
         if index == PATTERN_WARNING:
             warning_text = read_warning_line(child, safe_text(child.after)).strip()

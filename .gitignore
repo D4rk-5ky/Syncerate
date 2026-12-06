@@ -10,10 +10,62 @@ config/*.toml
 !*.example.conf
 !config/example-Syncerate.toml
 
+# Environment files and local overrides
+.env
+.env.*
+*.env
+!*.env.example
+*.local
+*.local.*
+local_settings*
+
+# Credentials, keys and certificates with private key material
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+id_rsa*
+id_ecdsa*
+id_ed25519*
+*.ppk
+credentials*
+*credentials*.json
+*.secret
+*.secrets
+secrets/
+*.kdbx
+.netrc
+.pgpass
+
 # Runtime logs and output
 *.log
 *.err
 *.out
+
+# Runtime state, PID and lock files
+*.pid
+*.state
+*.lock
+
+# Local databases and dumps
+*.db
+*.sqlite
+*.sqlite3
+*.sql
+*.dump
+*.bak
+*.backup
+
+# Debug output and crash dumps
+core
+core.*
+*.core
+*.dmp
+*.stackdump
+debug/
+*.debug
 
 # Python bytecode and caches
 __pycache__/
@@ -22,6 +74,19 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+.hypothesis/
+
+# Python virtual environments
+.venv/
+.venv*/
+venv/
+env/
+ENV/
 
 # Build and packaging caches
 .build/
@@ -32,14 +97,35 @@ build/
 dist/*
 !dist/README.md
 
+# Distribution archives
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.tar.xz
+*.whl
+
+# Internal audit and verification reports (not part of the public project)
+VERIFICATION.md
+PACKAGE_MANIFEST.json
+*verification-report*
+*audit-report*
+*AUDIT*.md
+
 # Temporary files
 *.tmp
 *.temp
 *~
+*.orig
+*.rej
 
-# Local editor files
+# Local editor files and personal IDE settings
 .vscode/
 .idea/
+*.code-workspace
+*.sublime-workspace
+.DS_Store
+Thumbs.db
 
 # Kernel-backed per-TOML safelock files; never remove while running
 *.toml.lock

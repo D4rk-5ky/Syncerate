@@ -277,7 +277,7 @@ class SyncoidRunnerTests(unittest.TestCase):
 
     def test_openssh_permanently_added_known_host_warning_is_nonfatal(self):
         summary = self.run_fake(
-            "print(\"Warning: Permanently added '10.0.0.135' (ED25519) to the list of known hosts.\", flush=True)\n"
+            "print(\"Warning: Permanently added '192.0.2.10' (ED25519) to the list of known hosts.\", flush=True)\n"
         )
         self.assertFalse(summary.has_missing_dataset_failure)
 

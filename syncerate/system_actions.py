@@ -23,7 +23,9 @@ def SystemAction(app_config: AppConfig, logger: logging.Logger) -> None:
     logger.info("%s", app_config.system_option)
     logger.info("")
 
-    if app_config.mail_enabled:
+    # The delay only exists to let the local mail system deliver the success
+    # email. When SendMailOnSuccess is false no email was sent, so do not wait.
+    if app_config.mail_enabled and app_config.send_mail_on_success:
         logger.info("Gonna sleep for 2 minutes to insure mail is sent")
         logger.info("")
         logger.info("Then execute the command\t:\t%s", app_config.system_option)
@@ -31,7 +33,7 @@ def SystemAction(app_config: AppConfig, logger: logging.Logger) -> None:
         logger.info("----------")
         time.sleep(120)
     else:
-        logger.info("No mail option chosen")
+        logger.info("No success mail was sent; no delay needed")
         logger.info("")
         logger.info("Gonna execute the command\t:\t%s", app_config.system_option)
         logger.info("")
