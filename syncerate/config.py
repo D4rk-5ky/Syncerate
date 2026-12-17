@@ -52,6 +52,8 @@ CONFIG_OPTION_LOCATIONS = {
         "RetryBrokenPipe",
         "BrokenPipeRetryCount",
         "BrokenPipeRetryWaitSeconds",
+        "ContinueOnBrokenPipe",
+        "BrokenPipeMaxDatasets",
     ),
 }
 
@@ -264,6 +266,17 @@ def load_app_config(config_path: str) -> AppConfig:
             "runtime.BrokenPipeRetryWaitSeconds must be zero or a positive whole number"
         )
 
+    broken_pipe_max_datasets = _integer(
+        runtime,
+        "runtime",
+        "BrokenPipeMaxDatasets",
+        fallback=0,
+    )
+    if broken_pipe_max_datasets < 0:
+        raise ValueError(
+            "runtime.BrokenPipeMaxDatasets must be zero (no limit) or a positive whole number"
+        )
+
     dry_run = _boolean(runtime, "runtime", "DryRun")
     continue_on_missing_dataset = _boolean(
         runtime, "runtime", "ContinueOnMissingDataset"
@@ -275,6 +288,7 @@ def load_app_config(config_path: str) -> AppConfig:
         fallback=True,
     )
     retry_broken_pipe = _boolean(runtime, "runtime", "RetryBrokenPipe")
+    continue_on_broken_pipe = _boolean(runtime, "runtime", "ContinueOnBrokenPipe")
     use_ssh_agent = _boolean(ssh, "ssh", "UseSSHAgent")
     send_mail_on_success = _boolean(
         mail,
@@ -392,6 +406,8 @@ def load_app_config(config_path: str) -> AppConfig:
         continue_without_resume=continue_without_resume,
         broken_pipe_retry_count=broken_pipe_retry_count,
         broken_pipe_retry_wait_seconds=broken_pipe_retry_wait_seconds,
+        continue_on_broken_pipe=continue_on_broken_pipe,
+        broken_pipe_max_datasets=broken_pipe_max_datasets,
         broker_address=broker_address,
         broker_port=broker_port,
         mqtt_username=mqtt_username,

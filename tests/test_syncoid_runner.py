@@ -545,6 +545,11 @@ class SyncoidRunnerTests(unittest.TestCase):
             ("cannot receive new filesystem stream: destination 'missingpool' does not exist", 2),
             ("WARNING: Skipping dataset (dataset no longer exists): pool/missing...", 0),
             ("WARN: Skipping dataset (dataset no longer exists): pool/missing...", 2),
+            # Exact Syncoid 2.2.0 output (Ubuntu 24.04 / Debian 12 package), found by
+            # the sandbox run: a missing source is printed with a plain "ERROR:" prefix,
+            # and a disappeared recursive child as "WARN Skipping" without a colon.
+            ("ERROR: cannot open 'pool/missing': dataset does not exist", 2),
+            ("WARN Skipping dataset (dataset no longer exists): pool/missing...", 0),
         ]
         for message, code in cases:
             with self.subTest(message=message):

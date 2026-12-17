@@ -31,6 +31,9 @@ class AppConfig:
     retry_broken_pipe: bool = False
     broken_pipe_retry_count: int = 1
     broken_pipe_retry_wait_seconds: int = 10
+    continue_on_broken_pipe: bool = False
+    # 0 means no limit on how many pairs may be skipped after Broken Pipe.
+    broken_pipe_max_datasets: int = 0
     continue_on_missing_dataset: bool = False
     continue_without_resume: bool = True
     broker_address: str = ""
@@ -144,6 +147,8 @@ class MissingDatasetFailure:
 class ReplicationSummary:
     """Aggregate conditions collected while processing the dataset list."""
 
+    # Pairs skipped after exhausting their Broken Pipe retries while
+    # ContinueOnBrokenPipe is enabled. Kept in run order.
     broken_pipe_failed_datasets: list[DatasetPair] = field(default_factory=list)
     missing_dataset_failures: list[MissingDatasetFailure] = field(default_factory=list)
     transferred_bytes: int = 0

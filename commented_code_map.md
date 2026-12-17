@@ -1,6 +1,6 @@
 # Syncerate commented code map
 
-This document maps the modular Syncerate implementation in version `0.4.56`. It explains what every module, class, function, command stage, and safety branch does and why it exists.
+This document maps the modular Syncerate implementation in version `0.4.60`. It explains what every module, class, function, command stage, and safety branch does and why it exists.
 
 ## Application layout
 
@@ -27,6 +27,7 @@ tests/
 ├── __init__.py
 ├── helpers.py
 ├── test_app_and_logging.py
+├── test_broken_pipe_continuation.py
 ├── test_cli_contract.py
 ├── test_config.py
 ├── test_datasets.py
@@ -39,9 +40,17 @@ tests/
 ├── test_packaging.py
 ├── test_privacy_hygiene.py
 ├── test_review_regressions.py
+├── test_sandbox_findings.py
+├── test_suite_hygiene.py
 ├── test_syncoid_runner.py
 ├── test_system_actions.py
-└── test_transfer_progress.py
+├── test_transfer_progress.py
+└── sandbox/                       (no __init__.py: not part of normal discovery)
+    ├── README.md
+    ├── sandbox_env.sh
+    ├── run_sandbox_tests.sh
+    ├── sandbox_support.py
+    └── test_sandbox_e2e.py
 ```
 
 The dependency direction is intentionally one-way:
@@ -95,7 +104,7 @@ Keeping `sys.exit()` at this boundary means internal modules return values or ra
 ### `VERSION` and `__version__`
 
 ```python
-VERSION = "0.4.56"
+VERSION = "0.4.60"
 __version__ = VERSION
 ```
 
@@ -370,6 +379,7 @@ Important fields:
 - `backup_title` / `backup_comment`: optional `[backup]` metadata; TOML multiline strings are supported for comments;
 - `source_list_path`, `destination_list_path`, `syncoid_command`: `[syncoid]` dataset-list and command-template settings;
 - `continue_without_resume`, `retry_broken_pipe`, `broken_pipe_retry_count`, `broken_pipe_retry_wait_seconds`: `[runtime]` replication runtime/error-handling policy settings;
+- `continue_on_broken_pipe` (default `false`) and `broken_pipe_max_datasets` (default `0` = no limit): `[runtime].ContinueOnBrokenPipe` / `BrokenPipeMaxDatasets`, added in 0.4.59. They decide whether a pair that exhausted its Broken Pipe retries stops the run or is skipped so later pairs continue, and how many skipped pairs are allowed before the run is stopped;
 - `password_option`, `use_ssh_agent`, `ssh_agent_key_lifetime_seconds`: `[ssh]` credential/agent settings.
 
 Native TOML Booleans are retained as Python `bool` values; quoted `"true"`/`"false"` strings are rejected by the loader. String-valued controls such as `PassWord = "No"`, `Mail = "No"`, `LogDestination = "No"`, and `SystemAction = "No"` remain strings because those settings can also hold real values.
@@ -416,7 +426,8 @@ Properties:
 
 - `failed_datasets`: computed as attempted minus completed; not-yet-attempted pairs are excluded. This avoids incorrectly labeling future pairs as failed after an early fatal error.
 
-- `has_broken_pipe_warning`: true when at least one pair exhausted its configured ordinary Broken Pipe retries.
+- `broken_pipe_failed_datasets` (field): pairs skipped after exhausting their Broken Pipe retries while `ContinueOnBrokenPipe` is enabled, in run order. Before 0.4.59 nothing filled this list.
+- `has_broken_pipe_warning`: true when at least one pair exhausted its configured ordinary Broken Pipe retries and was skipped. Despite the historical name, `main()` treats it as a failure (exit `2`, or `8` together with missing data).
 - `has_missing_dataset_failure`: true when at least one missing dataset/pool failure was recorded. This drives the final exit-code-8 failure path whether continuation was disabled or enabled.
 
 ## `syncerate/cli.py`
@@ -452,7 +463,7 @@ Ordered tuple derived from `CONFIG_OPTION_LOCATIONS`, so startup logging follows
 
 ### `CONFIG_OPTION_LOCATIONS`
 
-Single schema map assigning every supported configuration key to its owning table. Regression tests compare both `load_app_config()`'s actual helper-based option accesses and `config/example-Syncerate.toml` against this map exactly, preventing a supported option from being added to code without also being represented in the example. It currently contains 38 options.
+Single schema map assigning every supported configuration key to its owning table. Regression tests compare both `load_app_config()`'s actual helper-based option accesses and `config/example-Syncerate.toml` against this map exactly, preventing a supported option from being added to code without also being represented in the example. It currently contains 40 options.
 
 ### `option_is_enabled(value)`
 
@@ -568,6 +579,10 @@ Formats the non-negative measured byte total using 1024-based thresholds and aut
 ### `format_missing_dataset_failures(replication_summary)`
 
 Formats every recorded missing-data failure as `source -> destination` followed by the matched ZFS/Syncoid lines. It is shared by the top-level error diagnostics and failure email so the same pair/reason formatting is not duplicated.
+
+### `format_broken_pipe_failures(replication_summary)`
+
+Formats every pair in `broken_pipe_failed_datasets` as `- source -> destination` followed by `Broken Pipe retries exhausted; dataset skipped.` One formatter is shared by the runner's limit error, `main()`'s final error and its missing-data combination, the terminal/`.log`/`.err` diagnostics, and the failure email, so all of them list the same pairs.
 
 ### `format_final_run_summary(app_config, elapsed_seconds, replication_summary=None, *, dry_run=False, planned_dataset_count=None)`
 
@@ -690,8 +705,9 @@ Builds the current success and failure message variants:
 
 - successful real run;
 - successful dry run;
-- a Broken Pipe warning summary supplied by a compatibility caller (current execution stops on retry exhaustion);
-- missing ZFS dataset/pool failure (fail-fast or continue-list);
+- a Broken Pipe warning summary supplied by a compatibility caller (current execution never reports skipped pairs as success);
+- Broken Pipe continuation failure (exit `2` with a summary whose `broken_pipe_failed_datasets` is non-empty): subject `Error running Syncerate.py - Broken Pipe retries exhausted`, a sentence saying whether the list was completed or `BrokenPipeMaxDatasets` stopped it, that `SystemAction` was not run, and every skipped pair; logs are attached or inlined as for other failures;
+- missing ZFS dataset/pool failure (fail-fast or continue-list), which also lists pairs skipped after Broken Pipe when both happened;
 - script error;
 - Syncoid error;
 - MQTT error.
@@ -722,7 +738,7 @@ Builds the structured Home Assistant status JSON. The payload contains:
 
 On a preflight pair validation failure (`1`), `validation_report` adds all indexed `matching_datasets` and `mismatching_datasets`, the source/destination list counts, and includes the mismatches in the backward-compatible `failed_datasets` array. These values are full paths plus explicit reason; no dataset transfer was attempted. These fields are absent for normal jobs to preserve the existing successful-publish schema.
 
-The configured `SyncoidCommand` is deliberately excluded from MQTT JSON so connection endpoints, key paths, and command options are not exposed to MQTT subscribers. For compatibility callers supplying a Broken Pipe warning summary, the payload retains the success status, warning flag, and skipped dataset list. Current execution stops with code `2` on retry exhaustion and publishes a failure. Missing dataset/pool runs publish `status: failure`, exit code `8`, and structured source/destination/reason objects in `failed_datasets`. `json.dumps()` is used instead of hand-built JSON so quotes, newlines, and non-ASCII text are escaped correctly.
+The configured `SyncoidCommand` is deliberately excluded from MQTT JSON so connection endpoints, key paths, and command options are not exposed to MQTT subscribers. For compatibility callers supplying a Broken Pipe warning summary, the payload retains the success status, warning flag, and skipped dataset list. Current execution publishes a failure with code `2` on retry exhaustion. With `ContinueOnBrokenPipe`, each skipped pair is listed in `skipped_datasets` and also in `failed_datasets` with the reason `Broken Pipe retries exhausted; dataset skipped.`, so Home Assistant automations that only read `failed_datasets` still see it. `warning` is computed as `success and has_broken_pipe_warning`, so a failure event never claims to be a successful run with warnings. Missing dataset/pool runs publish `status: failure`, exit code `8`, and structured source/destination/reason objects in `failed_datasets`. `json.dumps()` is used instead of hand-built JSON so quotes, newlines, and non-ASCII text are escaped correctly.
 
 ### `send_mqtt_messages(app_config, logger, *, success=True, exit_code=0, error_message="", stderr_text="", replication_summary=None, dry_run=False, dry_run_dataset_pairs=None, validation_report=None)`
 
@@ -879,7 +895,35 @@ Replacing placeholders after splitting preserves spaces inside dataset names.
 
 ### `format_dry_run_report(app_config, dataset_pairs)`
 
-Builds the application-level dry-run planning report without executing anything. It reuses `build_syncoid_command()` for every validated `DatasetPair`, so the command displayed to the user is generated by the exact same argv construction code as a real run. The report states that no replication occurred, records the planned-pair count, shows whether successful email/MQTT and failure email/MQTT are configured, and lists each `source -> destination` plus the shell-style planned command. This is intentionally pure formatting/planning: it does not resolve passwords, start an agent, spawn Syncoid, query ZFS, or execute post-run actions.
+Builds the application-level dry-run planning report without executing anything. It reuses `build_syncoid_command()` for every validated `DatasetPair`, so the command displayed to the user is generated by the exact same argv construction code as a real run. The report states that no replication occurred, records the planned-pair count, shows whether successful email/MQTT and failure email/MQTT are configured, and lists each `source -> destination` plus the shell-style planned command. This is intentionally pure formatting/planning: it does not resolve passwords, start an agent, spawn Syncoid, query ZFS, or execute post-run actions. It also shows a `Broken Pipe policy` line from `broken_pipe_policy_text()`, lists any `shared_source_warnings()` and `broken_pipe_policy_warnings()` as `WARNING` lines, and reports `Syncoid executable` using `find_syncoid_executable()`: the resolved path, or `NOT FOUND - a real run would fail` plus the `missing_syncoid_message()` explanation. This is informational only and never fails the dry run, so configurations stay testable on machines without Syncoid.
+
+### `_syncoid_identifier(command)`
+
+Returns the last `--identifier` value (`--identifier=NAME` or `--identifier NAME`) in a built Syncoid argv, or `None`.
+
+### `shared_source_warnings(app_config, dataset_pairs)`
+
+Groups the validated pairs by source and builds each pair's real argv with `build_syncoid_command()` (template plus per-destination arguments). For a source used by two or more pairs that create Syncoid sync snapshots (no `--no-sync-snap`), it returns a warning unless every such pair has a distinct `--identifier`. Reason, confirmed on real ZFS by the sandbox: Syncoid names sync snapshots `syncoid_<host>_<time to the second>` and prunes older ones, so without identifiers the second pair can fail with `dataset already exists` and each run deletes the other destination's incremental base. It only warns: rejecting such lists would break existing configurations.
+
+### `broken_pipe_policy_text(app_config)`
+
+Returns one human-readable line describing the effective ordinary Broken Pipe policy: disabled; retry N times then stop the run; or retry N times then skip and continue, with or without a skipped-pair limit. It is used only for the dry-run report and has no runtime effect.
+
+### `broken_pipe_policy_warnings(app_config)`
+
+Returns warnings for Broken Pipe options that are set but have no effect: `ContinueOnBrokenPipe = true` without `RetryBrokenPipe = true`, and a non-zero `BrokenPipeMaxDatasets` without both `RetryBrokenPipe` and `ContinueOnBrokenPipe`. `main()` logs them at WARNING level at startup and the dry-run report shows them. They are warnings, not configuration errors, so existing files keep running unchanged.
+
+### `_skip_broken_pipe_pair(app_config, dataset_pair, summary, logger)`
+
+Called by `run_replications()` when a pair has exhausted its Broken Pipe retries and `ContinueOnBrokenPipe` is enabled. It appends the pair to `summary.broken_pipe_failed_datasets` and logs `Broken Pipe retries exhausted for ...` at ERROR level, which reaches the terminal, `.log` and `.err`. It then returns `True` with a `Skipping this dataset pair and continuing ...` line, or `False` with a `stopping the run` line once the number of skipped pairs has reached a non-zero `BrokenPipeMaxDatasets`.
+
+### `find_syncoid_executable(command, environment=None)`
+
+Returns the executable that would run for `command[0]`: an absolute or relative path is accepted only if it is an executable regular file; a bare name is resolved with `shutil.which()` against the PATH the child will receive (`environment`, else the current process). Returns `None` when nothing is found. Added because the 0.4.57 sandbox run showed that cron's `PATH=/usr/bin:/bin` does not contain the packaged `/usr/sbin/syncoid`.
+
+### `missing_syncoid_message(program, environment=None)`
+
+Builds the user-facing explanation for an unavailable Syncoid: the program name, the PATH that was searched, the reason (scheduled jobs often have a shorter PATH) and the fix (an absolute path such as `/usr/sbin/syncoid` in `SyncoidCommand`). Shared by `ssh_command()` and the dry-run report so both say the same thing.
 
 ### `effective_user_name()`
 
@@ -956,7 +1000,7 @@ consumption, timeouts and cleanup policy are unchanged.
 
 ### `ssh_command(syncoid_command, password, run_context, logger, retry_broken_pipe=False, process_env=None, continue_without_resume=True, transfer_callback=None)`
 
-Starts Syncoid under Pexpect using an argv list and optional private-agent environment. The child is decoded as UTF-8 with `codec_errors="replace"`: SSH banners, remote shells and ZFS can emit bytes that are not UTF-8, and with strict decoding a single such byte raised `UnicodeDecodeError` and aborted the whole run with exit 2. The same applies to the `ssh-add` child.
+Starts Syncoid under Pexpect using an argv list and optional private-agent environment. If Pexpect cannot start the program (`pexpect.ExceptionPexpect`, e.g. `syncoid` not on PATH), the error is logged and raised as `SyncerateError(kind="script", exit 2)` with `missing_syncoid_message()`; previously it escaped as an unhandled traceback ("Unhandled script error"). The child is decoded as UTF-8 with `codec_errors="replace"`: SSH banners, remote shells and ZFS can emit bytes that are not UTF-8, and with strict decoding a single such byte raised `UnicodeDecodeError` and aborted the whole run with exit 2. The same applies to the `ssh-add` child.
 
 `PATTERN_PROGRESS_REFRESH` (`\r(?=[^\r\n])`, the last pattern) consumes output up to a lone carriage return that is followed by more output, i.e. pv/mbuffer progress redraws. Pexpect keeps all unmatched output in its buffer and re-scans the whole buffer on every read; without this pattern, hours of pv refreshes made each read slower (about 0.35 s per read after 12 hours) and CPU use grew with transfer duration. Because it is listed last, any other pattern starting at or before the same position wins a tie, and no other pattern can span a lone CR. `\r\n` line endings are never consumed, including when the `\n` arrives in a later read. The raw `.out` logfile and the `TransferByteCounter` (`logfile_read`) still receive all output unchanged. A side effect is that `child.before` (used for bounded error context) no longer contains megabytes of progress redraws. The monitor processes warnings as complete lines before considering error/prompt matches on the same line. Labels `WARN` and `WARNING` are matched case-insensitively at a line boundary, with optional indentation. A following delimiter is required so an ordinary word such as `WARNINGS` is not mistaken for a warning.
 
@@ -977,7 +1021,7 @@ Non-warning behavior remains:
 - Missing stale-resume source output marks recovery active. Fresh `INFO: Sending incremental/full` output clears it.
 - A non-warning Broken Pipe follows recovery and optional retry handling. When missing-data evidence is already recorded, wait for the actual child status instead of treating its secondary Broken Pipe as a separate retry condition.
 - Complete non-warning ZFS receive/create/write ENOSPC errors matching `_ZFS_OUT_OF_SPACE_TEXT` are immediately fatal through `fail_out_of_space()`; the line must match in full (or complete at EOF). Resume recovery, ordinary Broken Pipe retry, and missing-dataset continuation never override the failure. Warnings/debug echoes do not match.
-- Complete non-warning missing dataset/pool and destination-parent/receive errors matching `_ZFS_MISSING_DATASET_OR_POOL_TEXT` record deferred failure evidence. The monitor immediately copies bounded preceding raw child context plus the exact matched line into ERROR logging, starts one fixed 5-second cleanup deadline, and does not extend that deadline if more missing-data lines arrive. EOF copies any trailing failure output (for example a receive failure) into `.err`. Generic no-datasets messages and missing snapshots/bookmarks do not qualify.
+- Complete non-warning missing dataset/pool and destination-parent/receive errors matching `_ZFS_MISSING_DATASET_OR_POOL_TEXT` record deferred failure evidence. The optional line prefix accepts `CRITICAL ERROR:` (with an optional `getzfsvalue ...:` context) and the plain `ERROR:` that Syncoid 2.2.0 prints for a missing source dataset; the remainder must still be a definitive missing-dataset/pool diagnostic, so unrelated `ERROR:` lines and missing snapshots never match. Before 0.4.57 the plain prefix was not accepted, so on Syncoid 2.2.0 a missing source ended as an unknown Syncoid crash (exit 2) and `ContinueOnMissingDataset` was ignored. The monitor immediately copies bounded preceding raw child context plus the exact matched line into ERROR logging, starts one fixed 5-second cleanup deadline, and does not extend that deadline if more missing-data lines arrive. EOF copies any trailing failure output (for example a receive failure) into `.err`. Generic no-datasets messages and missing snapshots/bookmarks do not qualify.
 - During that fixed cleanup window, ordinary authentication/connection/fatal pattern handling remains active. A secondary Broken Pipe remains part of the already-recognized missing-data failure. If Syncoid reaches EOF, its real exit status is preserved. If it does not exit before the deadline, Pexpect's timeout path force-terminates only that already-failed attempt and returns explicit `missing_dataset_cleanup_forced` state so the outer list cannot hang forever.
 - EOF returns the actual child and attempt summary; `run_replications()` checks its exit status or signal.
 
@@ -996,7 +1040,7 @@ For each pair it:
 5. leaves stale interrupted-receive recovery inside the same Syncoid process instead of constructing a second resume-bypass command;
 6. when enabled, gives each dataset its own `app_config.broken_pipe_retry_count` allowance and waits `app_config.broken_pipe_retry_wait_seconds` before every ordinary Broken Pipe retry;
 7. never retries or continues after fatal ZFS ENOSPC: `ssh_command()` raises code `12` before it can return an attempt summary, and the application failure handler notifies according to enabled channels;
-8. raises a script error with code `2` when ordinary Broken Pipe retries are exhausted, stopping the whole list; zero retries fails on the first ordinary Broken Pipe;
+8. when ordinary Broken Pipe retries are exhausted: with `ContinueOnBrokenPipe = false` (default) raises a script error with code `2`, stopping the whole list (zero retries fails on the first ordinary Broken Pipe). With `true` it calls `_skip_broken_pipe_pair()`, reports the pair as `failed` to the live-progress callback, and either moves to the next pair or, once `BrokenPipeMaxDatasets` skipped pairs are reached, raises a `broken_pipe` `SyncerateError` (code `2`) whose `child_before` lists the skipped pairs. A pair that succeeds on a retry is never recorded, so it does not count toward the limit;
 8. closes the child;
 9. when `ssh_command()` force-stopped a process that failed to exit within the fixed missing-data cleanup window, treats the deliberate termination as an already-confirmed missing-data attempt rather than converting its signal into an unrelated fatal error;
 10. otherwise, only when recognized runtime missing-data evidence was observed, accepts Syncoid exit `0`, `1`, or `2` for the missing-data policy path; exit codes alone never qualify;
@@ -1005,6 +1049,8 @@ For each pair it:
 13. preserves any other real Syncoid exit code immediately, including an exit outside `0`/`1`/`2` after earlier missing-data text, so a later unrelated failure is not masked;
 14. treats the missing-destroy-snapshot message as nonfatal only if Syncoid ultimately exits `0`; any other exit remains authoritative;
 15. adds each attempt's actual measured bytes to the run-level `ReplicationSummary` and ANDs its completeness flag into the run-level measurement status.
+
+Skipped Broken Pipe pairs remain attempted but not completed, so they appear in `failed_datasets`. The function returns normally after the list completes, and `main()` turns a non-empty skip list into the final failure.
 
 It accepts an optional caller-owned `summary` object: on each pair it increments `attempted_datasets` once before starting that pair, and after a verified exit-zero result increments `completed_datasets` once. It sets `total_datasets` from the validated input list. The caller retains counters if an in-progress attempt throws a fatal exception. The function returns `ReplicationSummary`, including any accumulated missing-data failures, instead of raising code `8` itself. With `ContinueOnMissingDataset = False`, it returns immediately after the first recorded missing-data pair so `app.main()` can report the normal code-`8` failure. With the option enabled, it continues later pairs and returns all recorded missing-data failures after the list completes. `broken_pipe_retries_used` is initialized inside the dataset loop, so every dataset pair receives the full configured retry count independently. Bytes transferred by failed Broken Pipe attempts remain part of the total because those bytes really crossed the send pipeline before the retry; the replacement attempt contributes its own bytes separately. No transfer is started in parallel, preserving sequential behavior.
 
@@ -1016,6 +1062,7 @@ Writes the appropriate final diagnostics for:
 
 - known matched child errors;
 - deferred missing ZFS dataset/pool failures, including every recorded pair/reason and the final script exit code;
+- `broken_pipe` failures (0.4.59): pairs skipped after exhausting Broken Pipe retries, the reason, every skipped pair and the exit code;
 - unknown Syncoid nonzero exits;
 - MQTT failures;
 - general script failures.
@@ -1048,13 +1095,14 @@ Execution order:
 5. acquire the exclusive, non-blocking canonical `.toml.lock` through `BackupLock.acquire()` **before creating log files**; conflicts return code 13 and lock-setup errors 14 through the normal failure notification boundary;
 6. create `RunContext` and configure the logger only after acquisition succeeds; a rejected launch builds an isolated, unique-suffix RunContext for its separate rejection error mail and logs;
 7. log safe startup settings;
-8. load and validate `DatasetPair` objects;
+8. load and validate `DatasetPair` objects, then log each `shared_source_warnings()` and `broken_pipe_policy_warnings()` entry at WARNING level (non-fatal);
 9. **dry-run branch:** build/log `format_dry_run_report()`, capture runtime, call `successfull_run(..., dry_run=True, ...)`, and return without credentials, agent, Syncoid, ZFS transfer, or system action;
 10. **real-run branch:** resolve the optional password/passphrase;
 11. enter `private_ssh_agent()` (a no-op when disabled);
 12. pass a caller-retained `ReplicationSummary` into replication so all per-pair outcomes survive even when a child raises before return;
 13. leave the agent context so identities/socket/process are cleaned before notifications;
-14. if `ReplicationSummary.has_missing_dataset_failure` is true, build one code-`8` `dataset_missing` error containing all recorded pairs/reasons instead of entering the success stage; depending on `ContinueOnMissingDataset`, the summary may represent the first failed pair only or failures accumulated while later pairs continued;
+14. if `ReplicationSummary.has_missing_dataset_failure` is true, build one code-`8` `dataset_missing` error containing all recorded pairs/reasons instead of entering the success stage; depending on `ContinueOnMissingDataset`, the summary may represent the first failed pair only or failures accumulated while later pairs continued. Pairs also skipped after Broken Pipe are appended to its message and details, so they are never hidden;
+14a. otherwise, if pairs were skipped after Broken Pipe (`ContinueOnBrokenPipe`), raise a code-`2` `broken_pipe` error that lists them. The run is a failure, so success notifications and `SystemAction` do not run, and failure mail/MQTT/live status report it;
 15. otherwise capture the monotonic elapsed runtime and pass it into real successful completion handling, with a nested `publish_live_success()` hook as `before_system_action`; it calls `live_monitor.finish("success", ...)` and `live_monitor.stop()` when live MQTT is enabled. A `SystemAction` such as `shutdown -P now` can end the process; previously the live result was only published after the action returned, so it was never sent and Home Assistant saw the running heartbeat disappear (triggering the "heartbeat lost" alert) instead of a success. `finish()`/`stop()` are idempotent, so the existing post-run calls remain safe;
 16. return `0` only when no fatal/completed-list failure exists.
 
@@ -1113,7 +1161,7 @@ This explicit flow is why modules do not need shared mutable runtime globals.
 - Creates `dist/README.md` with the standalone-delivery explanation, expected `dist/Syncerate` path, `./build-pyinstaller.sh` command, and source-vs-generated-binary warning.
 - Counts final top-level `dist/` entries and fails unless there are exactly two: `dist/Syncerate` and `dist/README.md`; it rejects any unexpected third entry and rechecks both expected files.
 - Uses an exit trap to remove the generated `.build/` directory on success or failure.
-- Runs the final executable with `--version`, derives the expected program name from `basename dist/Syncerate`, and checks for exactly `Syncerate 0.4.56`, then runs `--help`; a broken/incomplete frozen application therefore fails the build script without falsely expecting the source filename `Syncerate.py`.
+- Runs the final executable with `--version` (always quoted as `"$EXECUTABLE"`: the project folder may contain spaces, and an unquoted path was split into words before 0.4.58), derives the expected program name from `basename dist/Syncerate`, and checks for exactly `Syncerate 0.4.58`, then runs `--help`; a broken/incomplete frozen application therefore fails the build script without falsely expecting the source filename `Syncerate.py`.
 
 ### `requirements-build.txt`
 
@@ -1144,8 +1192,8 @@ The packaged `tests/` directory uses only Python `unittest` plus Syncerate's exi
 - `ConfigTests`: groups TOML loader/schema validation tests.
 - `load_text()`: writes temporary TOML text and returns the validated `AppConfig`.
 - `test_shipped_example_config_loads()`: verifies the shipped TOML example parses and validates.
-- `test_shipped_example_contains_every_supported_config_option()`: compares the example's tables/keys exactly with `CONFIG_OPTION_LOCATIONS`, currently locking all 38 supported settings into the example.
-- `test_loader_option_accesses_match_documented_schema()`: AST-audits `load_app_config()` helper calls and requires every actually accessed option to match the same 38-key schema, closing the gap between code and example.
+- `test_shipped_example_contains_every_supported_config_option()`: compares the example's tables/keys exactly with `CONFIG_OPTION_LOCATIONS`, currently locking all 40 supported settings into the example.
+- `test_loader_option_accesses_match_documented_schema()`: AST-audits `load_app_config()` helper calls and requires every actually accessed option to match the same 40-key schema, closing the gap between code and example.
 - `test_valid_minimal_config_loads()`: verifies required minimal TOML plus documented defaults.
 - `test_continue_on_missing_dataset_defaults_false_and_requires_toml_boolean()`: locks safe default false and native-Boolean validation for `[runtime].ContinueOnMissingDataset`.
 - `test_runtime_policy_options_reject_old_syncoid_table_location()`: verifies the four moved runtime-policy options fail clearly if an older config leaves them under `[syncoid]`.
@@ -1171,6 +1219,7 @@ Covers blank/comment filtering, quoted `: ` inside extra arguments, malformed qu
 
 `run_fake()` executes temporary fake Syncoid processes under the real Pexpect monitor. Tests cover command construction, private-agent-disabled behavior, secret no-echo refusal, missing-destroy status preservation, ignored warning lines, configurable resume-unavailable handling, streamed/unterminated warnings, preserved non-warning errors and signals, benign `password`/`WARNINGS` text, real passphrase and OpenSSH password prompts, repeated normal send progress, Broken Pipe retry and fatal exhaustion behavior, and repeated host-key prompts.
 
+- `test_broken_pipe_exhaustion_stops_list_after_configured_retries()`: unchanged default behavior when `ContinueOnBrokenPipe` is off.
 - `test_failed_resume_retains_partial_dataset_statistics()`: runs real fake Syncoid processes for a successful pair followed by out-of-space, proving the aborted pair is failed and a later untouched pair is not counted failed.
 
 ### `tests/test_notifications.py` — `NotificationTests`
@@ -1198,11 +1247,17 @@ Covers the runtime-aware email summary header, compatibility JSON warning-summar
 
 Static tests verify the checked-in spec is one-file, explicitly collects Pexpect/Paho MQTT, pins build inputs, and keeps the build wrapper's clean-build, exactly-two-file `dist/`, Git-ignore, and frozen-CLI verification safeguards.
 
+- `test_build_script_works_when_the_project_path_contains_spaces()`: runs the same fake build from `3 - example folder/Syncerate copy`; it failed with the unquoted `$EXECUTABLE --version` before 0.4.58.
+- `test_shell_scripts_never_run_an_unquoted_variable_as_a_command()`: scans every `*.sh` for `$VAR ...` and `$($VAR ...)` command words, which ShellCheck does not report.
+- `_run_fake_build(root)`: shared body of the fake-PyInstaller build tests (fake interpreter, build, and checks that `dist/` holds exactly `Syncerate` and `README.md`).
+
 ### `tests/test_privacy_hygiene.py` — `PrivacyHygieneTests`
 
 Local-only privacy regressions for the distributed tree. They read project files and never open a network connection, and on failure they name only the affected file, never the offending value.
 
-- `project_files()`: yields every project file except generated or never-distributed directories (`.git`, `.build`, `build`, caches, virtual environments and `dist/`), so the scan covers what is shipped as source.
+- `virtual_environment_dirs()`: finds virtual environments inside the project by their `pyvenv.cfg` marker, whatever they are named (e.g. `venv with spaces`), because they contain third-party code.
+- `project_files()`: yields every project file except generated or never-distributed directories (`.git`, `.build`, `build`, caches, `dist/`) and any virtual environment from `virtual_environment_dirs()`, so the scan covers what is shipped as source.
+- `test_virtual_environments_with_any_name_are_not_scanned()`: a temporary venv with spaces in its name and a private address inside is not scanned.
 - `text_files()`: yields readable UTF-8 text files by known suffix (including extension-less files such as the dataset-list examples and the Home Assistant automation example); undecodable files are skipped rather than crashing the scan.
 - `png_chunk_types()`: walks the PNG chunk structure directly, without an imaging dependency, so the metadata check works anywhere the suite runs.
 - `test_only_documentation_or_loopback_ipv4_addresses_are_used()`: fails when any text file contains an IPv4 address outside loopback and the documentation-reserved ranges `192.0.2.0/24`, `198.51.100.0/24` and `203.0.113.0/24`. This prevents real LAN/WAN addresses copied from logs or terminal output from re-entering tests, examples or documentation.
@@ -1211,9 +1266,85 @@ Local-only privacy regressions for the distributed tree. They read project files
 - `test_internal_verification_reports_are_not_distributed()`: ensures internal release-verification records are not part of the project tree.
 - `test_gitignore_covers_secrets_environment_files_and_reports()`: checks that `.gitignore` still contains the core secret, environment, real-config, runtime, archive, virtual-environment and report rules while keeping the example TOML explicitly allowed.
 
+### `tests/test_broken_pipe_continuation.py` (0.4.59)
+
+Regression tests for `ContinueOnBrokenPipe` and `BrokenPipeMaxDatasets`. All runs use real child processes. `FAKE_SYNCOID` is a fake Syncoid that prints `Broken pipe`, after invalid UTF-8 bytes, for sources containing `bad`, only on the first attempt for `flaky`, and a Syncoid 2.2.0 missing-dataset error for `missing`; it records each attempt in `calls.txt`. `FAKE_MAIL` records mail argv and body, and is started through a `/bin/sh` `mail` launcher placed first on `PATH`. `calls(directory)` reads the attempt log.
+
+- `RunnerContinuationTests.run_pairs()` runs `run_replications()` with progress-stage capture. `test_continue_skips_exhausted_pair_and_runs_later_pairs()`, `test_limit_stops_run_after_xth_skipped_pair()` and `test_pair_recovered_by_retry_does_not_count_toward_limit()` fail on 0.4.58. `test_guard_continue_disabled_still_stops_at_first_exhausted_pair()` is a guard test for the unchanged default.
+- `ConfigAndPolicyTests.load()` writes a minimal TOML. Its tests are `test_defaults_and_parsing()`, `test_invalid_values_are_configuration_errors()` (negative, string, float, quoted and integer Booleans), `test_unused_options_warn_instead_of_failing()` and `test_dry_run_report_shows_policy_and_warnings()`.
+- `PayloadTests.test_failure_payload_lists_skipped_pairs_as_failed()`: failure JSON keeps `warning` false and lists skipped pairs in both arrays.
+- `MainContinuationTests.run_main()` reuses `AppAndLoggingTests.write_config` and runs `main()` with the fake mail on `PATH`. `test_main_continues_then_fails_with_exit_2_without_system_action()` checks that the later pair ran, exit 2, no `SystemAction`, and the mail subject and body. `test_main_missing_dataset_and_broken_pipe_skip_are_both_reported()` checks exit 8 with both lists in the mail.
+- `ScheduledRunTests.test_cli_child_continues_and_log_matches_terminal()` starts `Syncerate.py` as a child the way a scheduler or listener would. It uses a short `PATH`, no TTY, closed stdin and the C locale, with project, config and log folders whose names contain spaces. It checks that the terminal output and `.log` contain the same lines and that neither has a traceback; its nested `strip()` removes timestamps.
+
+### `tests/test_suite_hygiene.py` — `SuiteHygieneTests` (0.4.60)
+
+`MAIN_CALLING_MODULES` lists every normal test module that runs `app.main()` or the Syncerate CLI. `test_main_calling_tests_leave_working_directory_untouched()` runs those modules in a child Python process whose working directory is a new, empty temporary folder, with the project on `PYTHONPATH`. It requires them to pass and the folder to stay empty. It failed on 0.4.59 with `['test.toml.lock'] != []`. The module does not list itself, so the child never starts this test again.
+
+### `tests/test_sandbox_findings.py`
+
+Regressions for the 0.4.57 sandbox-audit findings that run without ZFS in the normal suite.
+
+- `MissingSourcePrefixTests.test_plain_error_prefix_is_a_missing_dataset()`: `ERROR:`, `CRITICAL ERROR:` and unprefixed missing-dataset lines all match `_ZFS_MISSING_DATASET_OR_POOL_RE`.
+- `MissingSourcePrefixTests.test_other_error_lines_are_not_missing_dataset()`: unrelated `ERROR:` lines, permission errors and missing snapshots do not.
+- `SyncoidExecutableTests.test_missing_executable_is_a_clear_configuration_error()`: `ssh_command()` with an empty PATH raises exit 2 (`kind="script"`) naming the PATH and the absolute-path fix.
+- `SyncoidExecutableTests.test_find_uses_the_childs_path_and_absolute_paths()`: `find_syncoid_executable()` honours the child PATH, absolute paths and the executable bit.
+- `SyncoidExecutableTests.test_dry_run_report_states_whether_syncoid_was_found()`: the dry-run report shows the resolved path or `NOT FOUND`.
+- `SharedSourceWarningTests.pairs()`: builds pairs for one source from destination lines (with per-destination arguments).
+- `SharedSourceWarningTests.test_warns_without_distinct_identifiers()` / `test_no_warning_when_safe()` / `test_dry_run_report_includes_the_warning()`: the shared-source warning appears exactly when sync snapshots could collide.
+
+`tests/test_syncoid_runner.py`'s `test_upstream_missing_data_messages_continue_to_next_pair()` additionally contains the exact Syncoid 2.2.0 lines (`ERROR: cannot open ...` and `WARN Skipping dataset ...` without a colon).
+
+## `tests/sandbox/` — real ZFS, Sanoid/Syncoid and OpenSSH
+
+An optional end-to-end suite (see `tests/sandbox/README.md`). The folder has no `__init__.py`, so `python3 -m unittest discover -s tests` does not discover it; every test also skips unless `SYNCERATE_SANDBOX=1`, root and a ready sandbox are present, so other runners that collect it simply skip.
+
+### `tests/sandbox/sandbox_env.sh`
+
+Creates and removes the sandbox. `setup` and `teardown` refuse to run unless root and `SYNCERATE_SANDBOX_CONFIRM=yes`, and reject unsafe sandbox directories.
+
+- `die()` / `log()`: error exit and progress output.
+- `require_root_and_confirmation()`: the opt-in and safety checks above; also rejects a sandbox directory containing whitespace, since it is written into `sshd_config` (the project folder itself may contain spaces).
+- `pool_vdevs()`: absolute vdev paths of a pool (`zpool status -P`, falling back to plain `status` for zfs-fuse).
+- `pool_is_ours()`: true only if every vdev is an image file inside the sandbox directory; `create_pool` and `teardown` never touch any other pool.
+- `start_zfs()`: uses kernel ZFS when `/dev/zfs` exists, otherwise starts `zfs-fuse` and waits until `zpool` responds. A zfs-fuse process that is still shutting down (visible but not answering) is waited out first, so it is never mistaken for a usable daemon.
+- `create_pool()`: recreates one file-backed sandbox pool with its mountpoint below the sandbox directory.
+- `setup_ssh()`: host key, an unencrypted and a passphrase-protected client key (random passphrase, 0600), per-user authorized keys, a private `sshd_config` on `127.0.0.1:$PORT`, a pinned `known_hosts`, then starts that sshd.
+- `setup_user()`: the `syncerate-sbx` account with a random password and a sudoers rule limited to `zfs`/`zpool`, validated with `visudo -c`.
+- `cmd_install()`: installs the required packages with apt.
+- `destroy_pool()`: `zpool destroy -f` with retries, because a zfs-fuse pool can stay busy briefly after its datasets are released.
+- `cmd_setup()` / `cmd_teardown()` / `cmd_status()`: the sub-commands. `cmd_teardown()` runs every cleanup step even if one fails, stops zfs-fuse only if `setup` started it (and waits until it has exited), and exits non-zero (keeping the pool images) if a pool could not be destroyed.
+
+### `tests/sandbox/run_sandbox_tests.sh`
+
+Optional `--install`, then `setup`, runs `tests.sandbox.test_sandbox_e2e` (source, or `dist/Syncerate` with `--binary`), and tears down unless `--keep`. Exits with the test result.
+
+### `tests/sandbox/sandbox_support.py`
+
+- `sandbox_ready()`: returns whether tests can run and why not (including a sandbox directory containing whitespace, which is not supported).
+- `zfs()`, `datasets_below()`, `snapshots_of()`, `mountpoint()`: small `zfs` wrappers.
+- `destroy_tree()`: destroys one dataset tree below a sandbox pool only; unmounts deepest-first and retries, because zfs-fuse reports "dataset is busy" for mounted trees and releases mounts asynchronously; raises if the tree survives so leftovers can never go unnoticed.
+- `tree_digest()`: SHA-256 of every file below a dataset, used to prove source and destination contents match.
+- `resume_supported()`: whether both pools support resumable receive.
+- `ssh_options()` / `secret()`: Syncoid SSH options for the sandbox sshd and reading the generated credentials.
+- `RunResult` (`combined`, `summary_value()`): exit code, output, the run's new log files and recorded mails.
+- `Case`: one test's private datasets and files. `config_dir` is where the TOML, lists and logs go (the case directory, or a sub-folder given to `write_config(config_subdir=...)`, e.g. one with spaces). `__init__()` creates them, `dataset()` / `add_data()` write random data, `cleanup()` destroys them, `_write_fake_mail()` installs a fake `mail` (a `/bin/sh` launcher that quotes the interpreter path, because a `#!` line cannot contain spaces, plus `mail_recorder.py`) that records argv and body, `write_lists()` / `write_config()` write the dataset lists and TOML, `command()` / `environment()` build the CLI invocation (source or `SYNCERATE_SANDBOX_BIN`), `run()` / `start()` / `finish()` run it synchronously or in the background, `_log_files()` / `_result()` collect results (every result is kept in `results` for the hidden-error check).
+- `wait_for()`: bounded polling.
+- `pkill()`, `ssh_transport_pids()`, `drop_ssh_transport()`: terminate only processes whose executable is exactly `ssh` and that carry the dataset's `zfs receive`, which simulates a dropped connection without killing the `sh -c` pipeline wrapper.
+- `quoted()`: shell quoting for paths.
+
+### `tests/sandbox/test_sandbox_e2e.py`
+
+`SandboxTestCase` creates one `Case` per test; `tearDown()` fails the test if any run printed a Python traceback or logging error, then cleans up; `assertExit()` shows the output tail on a wrong exit code; `assertNoSecret()` proves a credential appears nowhere in output or logs.
+
+- `ReplicationTests`: `test_config_lists_and_logs_in_a_folder_with_spaces()` (TOML, lists, logs, lock file and mail attachments in a space-containing folder; dry run and real run), `test_full_then_incremental_with_spaces_and_destination_args()` (byte-identical copies, mail attachments, measured transfer totals for full and incremental sends), `test_one_source_to_two_destinations()` (warning without identifiers; three healthy runs with distinct identifiers), `test_recursive_replication_of_child_datasets()`, `test_sanoid_snapshots_replicated_without_sync_snapshot()`, `test_quiet_syncoid_reports_transfer_as_unavailable()`, `test_dry_run_changes_nothing()`, `test_list_mismatch_transfers_nothing()`, `test_diverged_target_is_reported_as_failure()`.
+- `SshTests`: `test_remote_source_with_plain_key()`, `test_remote_destination_with_encrypted_key_and_configured_passphrase()`, `test_encrypted_key_without_configured_passphrase_fails_with_code_5()`, `test_private_ssh_agent_with_encrypted_key()`, `test_password_authentication_with_sudo_elevation()`, `test_wrong_password_fails_with_code_5()`, `test_unknown_host_key_prompt_is_answered()`, `test_connection_timeout_fails_with_code_6()` (listener that never sends a banner), `test_typed_passphrase_with_password_ask()` (drives `PassWord = "Ask"` through a pseudo-terminal), `test_agent_identity_is_reloaded_after_lifetime_expiry()`, `test_connection_refused_fails_with_code_7()`.
+- `ZfsFailureTests`: `missing_source_case()` helper; `test_missing_source_dataset_stops_list_with_code_8()`, `test_missing_source_dataset_continue_runs_later_pairs()`, `test_missing_destination_parent_is_a_missing_dataset_failure()`, `test_destination_out_of_space_is_fatal_code_12()`, `test_recursive_child_that_disappears_mid_run_fails_with_code_8()` (nested `remove_child_during_parent_transfer()`), `test_remote_destination_out_of_space_is_fatal_code_12()`, `test_resume_unsupported_stops_when_continue_without_resume_is_false()`; `broken_pipe_run()` (nested `drop_connection_once()`) for `test_dropped_ssh_connection_is_retried()` and `test_dropped_ssh_connection_without_retry_fails()`; `broken_pipe_continue_run()` (nested `keep_dropping()`, which terminates the SSH transport of every attempt for the first pair) for `test_exhausted_broken_pipe_skips_pair_and_continues()` (exit 2, second pair byte-identical, no `SystemAction`, failure mail lists the skipped pair) and `test_broken_pipe_max_datasets_stops_the_run()` (limit 1: exit 2, second pair never created).
+- `SafetyTests`: `test_second_run_of_same_config_is_rejected_while_first_runs()`, `test_cron_path_without_sbin_gives_clear_error_and_dry_run_warns()`, `test_system_action_runs_only_after_real_success()`.
+- `NotificationTests` (loopback `PacketBroker` per test; `setUp()`/`tearDown()`/`mqtt_block()`): `test_legacy_and_json_mqtt_success_and_failure()` (retained state and Home Assistant availability, JSON success and exit-8 failure), `test_unreachable_live_broker_never_affects_the_backup()`, `test_live_mqtt_during_real_transfer()` (no in-progress pair counted as failed, retained success, valid `default_entity_id`s, start/completed events, with a `SystemAction`).
+
 ### `tests/test_review_regressions.py`
 
-Regressions for the defects confirmed by the 0.4.56 review. Each fails on 0.4.55 (except the safety checks noted below) and passes on 0.4.56.
+Regressions for the defects confirmed by the 0.4.56 review. Each fails on 0.4.55 (except the safety checks noted below) and passes on 0.4.56 and later.
 
 - `connected_monitor()`: builds a `LiveBackupMonitor` with a fake connected client so published payloads can be inspected without a broker.
 - `LiveMonitorCounterTests.status_reports()`: extracts the status payloads published by a monitor.
@@ -1248,9 +1379,9 @@ Regressions for the defects confirmed by the 0.4.56 review. Each fails on 0.4.55
 - `README.md`: current user-facing installation/configuration/operation guide only. Release history belongs in `VERSIONING.md`.
 - `VERSIONING.md`: every created release and its code/behavior/documentation changes.
 - `Syncerate.spec`, `build-pyinstaller.sh`, and `requirements-build.txt`: reproducible one-file standalone build definition, wrapper, and pinned build inputs.
-- `dist/Syncerate`: Linux x86-64 PyInstaller executable rebuilt from the 0.4.56 source with pinned requirements; checked independently with `--version`, `--help`, a dry-run, a failing dataset preflight and a simulated transfer through a fake Syncoid child. It bundles Python, Pexpect and Paho; external Syncoid/ZFS/SSH/mail programs remain separate.
+- `dist/Syncerate`: Linux x86-64 PyInstaller executable rebuilt from the 0.4.60 source with pinned requirements; checked independently with `--version`, `--help`, a dry-run, a failing dataset preflight and a simulated transfer through a fake Syncoid child. It bundles Python, Pexpect and Paho; external Syncoid/ZFS/SSH/mail programs remain separate.
 - `dist/README.md`: tracked delivery-folder note explaining the expected standalone output and build command; it is the only non-executable file allowed in `dist/`.
-- `config/example-Syncerate.toml`: complete 38-option categorized TOML example kept synchronized exactly with `CONFIG_OPTION_LOCATIONS`.
+- `config/example-Syncerate.toml`: complete 40-option categorized TOML example kept synchronized exactly with `CONFIG_OPTION_LOCATIONS`.
 - `config/example-source-file` / `config/example-dest-file`: list syntax examples using fictional pool and dataset names (`tank`, `backuppool`, `other-pool`).
 - Home Assistant YAML examples: legacy availability and JSON-status consumption examples.
 - `_layouts/default.html` / `_config.yaml`: GitHub Pages presentation files. Version 0.4.23 removed the unused jQuery 1.12.4 include because no project code uses it. The Google site-verification `<meta>` tag is emitted only when `google_site_verification` is set in the site configuration; no verification token is shipped.
@@ -1337,8 +1468,8 @@ Every test/helper function is listed here explicitly so the code map remains exh
 
 ### `tests/test_notifications.py`
 
-- `NotificationTests`: groups the tests and their shared setup for this module.
-- `mqtt_config()`: test helper that builds a valid in-memory MQTT configuration with overridable legacy/JSON/Home Assistant/success-switch settings.
+- `NotificationTests`: groups the tests and their shared setup for this module. `setUp()` also creates a private temporary folder and sets `self.config_path` to a `test.toml` path inside it (0.4.60).
+- `mqtt_config()`: test helper that builds a valid in-memory MQTT configuration with overridable legacy/JSON/Home Assistant/success-switch settings. Unless a test overrides it, `config_path` is `self.config_path`. The tests that run `main()` therefore take their real per-TOML lock in that temporary folder. Before 0.4.60 they used the relative `test.toml` and left `test.toml.lock` in the folder the suite was run from.
 - `test_run_summary_email_header_matches_terminal_layout()`: verifies email uses the shared heading/title/multiline-comment/transfer/counts/runtime layout, with a blank line between each populated physical line, including metadata continuations.
 - `test_run_summary_email_header_includes_transferred_size()`: verifies successful mail contains the shared transfer total, all three dataset statistics, and runtime with an empty line after each field, just like terminal/`.log`.
 - `test_json_success_payload_includes_warning_and_skipped_pairs()`: regression check that json success payload includes warning and skipped pairs.

@@ -197,8 +197,9 @@ ContinueWithoutResume = false
 # Dataset-level ordinary Broken Pipe retry handling.
 # false = preserve normal Syncoid exit-status handling (default).
 # true  = retry the affected dataset using the count/wait values below.
-# Exhausting the allowance stops the entire run with exit 2; later pairs do not
-# start. A count of zero fails after the first detected ordinary Broken Pipe.
+# What happens when a dataset exhausts its allowance is set by
+# ContinueOnBrokenPipe below. A count of zero gives up on a dataset after its
+# first detected ordinary Broken Pipe.
 RetryBrokenPipe = true
 
 # Number of retries allowed for each dataset after the first ordinary Broken Pipe.
@@ -208,3 +209,22 @@ BrokenPipeRetryCount = 1
 # Whole seconds to wait before each ordinary Broken Pipe retry.
 # Must be zero or a positive whole number. Default when omitted: 10.
 BrokenPipeRetryWaitSeconds = 10
+
+# What to do when one dataset has exhausted its Broken Pipe retries.
+# Only used when RetryBrokenPipe = true (otherwise a startup warning is logged).
+# false (default when omitted) = stop the entire run with exit 2; later pairs
+#                                do not start.
+# true  = record that pair as skipped and continue with the next pair. When the
+#         list has finished, the run still fails with exit 2, failure mail/MQTT
+#         list every skipped pair, and SystemAction is not run.
+# A recognized missing dataset/pool (exit 8) or out-of-space error (exit 12)
+# keeps its own handling.
+ContinueOnBrokenPipe = false
+
+# Optional limit for ContinueOnBrokenPipe = true: after this many pairs have
+# been skipped because of Broken Pipe, stop the run with exit 2 instead of
+# starting the next pair. Only pairs that exhausted their retries count; a pair
+# that succeeded on a retry does not.
+# 0 (default when omitted) = no limit. Must be zero or a positive whole number.
+# Only used when RetryBrokenPipe and ContinueOnBrokenPipe are both true.
+BrokenPipeMaxDatasets = 0

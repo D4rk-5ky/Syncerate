@@ -2,7 +2,7 @@
 
 Syncerate processes each matching source and destination ZFS dataset pair listed in two text files. Dataset pairs run sequentially, and optional retry handling can repeat an individual pair when a Broken Pipe occurs.
 
-Current version: `0.4.56`
+Current version: `0.4.60`
 
 ## ⚠️ Disclaimer / Liability
 
@@ -95,7 +95,7 @@ Release builds can include a single-file executable at `dist/Syncerate`. The exe
 
 The executable does not bundle external operating-system programs. `syncoid`/Sanoid, OpenSSH, ZFS commands, and the optional local `mail` command must still exist on the target system when the corresponding Syncerate features use them. Configuration files and source/destination list files also remain external so they can be edited normally.
 
-The included `dist/Syncerate` is built from this release and reports `Syncerate 0.4.56`. It is a Linux x86-64 build; use the Python source or rebuild locally if your system is incompatible. Verify its version with `./dist/Syncerate --version` before scheduling it.
+The included `dist/Syncerate` is built from this release and reports `Syncerate 0.4.60`. It is a Linux x86-64 build; use the Python source or rebuild locally if your system is incompatible. Verify its version with `./dist/Syncerate --version` before scheduling it.
 
 PyInstaller output is platform-specific. A Linux x86-64 build is for compatible Linux x86-64 systems; build separately on Linux ARM/Raspberry Pi, Windows, or macOS for those platforms. PyInstaller is not a cross-compiler. Syncerate itself uses POSIX locking, PTYs and Unix account lookup; its supported runtime is Linux with ZFS. Rebuilding on Windows does not make those dependencies available.
 
@@ -171,7 +171,7 @@ Syncerate has four application flags. `--conf`/`-c` selects the required setting
 | `-c FILE`, `--conf FILE` | Yes for normal and dry runs | Selects the required Syncerate TOML configuration file. There is no implicit/default config path. Relative paths are resolved from the current working directory. Every run takes a non-blocking, exclusive per-file `flock` before starting work. |
 | `--dry-run` | No | Still acquires the same per-TOML lock as a real run. Forces dry-run on even when `[runtime].DryRun = false` in the selected settings file. It never forces a configured dry run off. The dry-run behavior validates configuration/dataset pairing, reports every exact planned Syncoid command, follows the normal success-notification controls, and does not start Syncoid, request credentials, start the private ssh-agent, or execute `SystemAction`. |
 | `-h`, `--help` | No | Prints the complete command syntax, flag descriptions, and examples, then exits with argparse's normal success status. It does not load the configuration, create logs, read dataset lists, request credentials, or start Syncoid. |
-| `--version` | No | Prints `<program-name> 0.4.56` for the 0.4.56 source entry point and for a standalone executable rebuilt from this release. The program name reflects the entry point used. The bundled Linux x86-64 `dist/Syncerate` reports 0.4.56. The flag exits without starting a replication run. |
+| `--version` | No | Prints `<program-name> 0.4.60` for the 0.4.60 source entry point and for a standalone executable rebuilt from this release. The program name reflects the entry point used. The bundled Linux x86-64 `dist/Syncerate` reports 0.4.60. The flag exits without starting a replication run. |
 
 ### `--conf FILE` / `-c FILE`
 
@@ -215,7 +215,7 @@ There is deliberately no CLI option that forces a configured `DryRun = true` bac
 
 Dry run still acquires the per-TOML lock and may create configured logs, send configured notifications, and publish independent live MQTT. It checks local configuration and pairing; it does not contact ZFS or SSH to verify the plan.
 
-The dry-run report includes the number of planned pairs and the exact shell-style Syncoid command that would be built for each source/destination pair. No credentials are requested, no private ssh-agent is started, Syncoid is never executed, no data is transferred, and `SystemAction` is skipped.
+The dry-run report includes the number of planned pairs, the effective Broken Pipe policy, and the exact shell-style Syncoid command that would be built for each source/destination pair. No credentials are requested, no private ssh-agent is started, Syncoid is never executed, no data is transferred, and `SystemAction` is skipped.
 
 Success notification behavior is identical to a real run: `[mail].SendMailOnSuccess` controls successful dry-run email and `[mqtt].SendMQTTOnSuccess` controls successful dry-run MQTT. Failure notifications are independent of those success switches. Successful dry-run MQTT never publishes the normal retained legacy success payload or Home Assistant `online` availability; it uses a non-retained JSON report instead.
 
@@ -234,7 +234,7 @@ Use this to see the executable's current syntax and examples. No `--conf` argume
 ./dist/Syncerate --version
 ```
 
-No `--conf` argument is needed when requesting the version. The displayed executable name intentionally follows the actual entry point, so source and PyInstaller builds do not have to pretend to have the same filename. Both source and included standalone executable report version `0.4.56`.
+No `--conf` argument is needed when requesting the version. The displayed executable name intentionally follows the actual entry point, so source and PyInstaller builds do not have to pretend to have the same filename. Both source and included standalone executable report version `0.4.60`.
 
 Run the packaged regression suite after installation or modification with:
 
@@ -243,6 +243,17 @@ python3 -m unittest discover -s tests -v
 ```
 
 The suite uses Python's standard `unittest` framework and the same `pexpect` dependency required by Syncerate. It uses fake child processes and does not run real ZFS replication. The MQTT compatibility tests additionally open an isolated localhost packet fixture; no external broker is contacted.
+
+### Sandbox end-to-end tests (real ZFS, Sanoid/Syncoid and SSH)
+
+`tests/sandbox/` contains a second, optional suite that runs the real CLI and the standalone executable against real ZFS pools, Sanoid/Syncoid and a private OpenSSH server on `127.0.0.1`. It covers local and remote replication, every SSH authentication path, real ZFS failure messages (missing datasets, out of space), dropped SSH connections, locking, dry run, `SystemAction`, mail, MQTT and live MQTT. **It changes the system it runs on** (pools, an SSH daemon, a test account), so run it only in a disposable VM or container:
+
+```bash
+sudo SYNCERATE_SANDBOX_CONFIRM=yes tests/sandbox/run_sandbox_tests.sh --install   # Python source
+sudo SYNCERATE_SANDBOX_CONFIRM=yes tests/sandbox/run_sandbox_tests.sh --binary    # dist/Syncerate
+```
+
+It uses kernel ZFS when available and otherwise userspace `zfs-fuse`. The normal command above does not run it (the folder has no `__init__.py`), and the sandbox tests skip themselves unless the sandbox is set up. See `tests/sandbox/README.md` for what is created, what is covered and the limits.
 
 ## Source dataset list
 
@@ -334,6 +345,22 @@ backupuser@192.0.2.20:backuppool/Example-Media: --recvoptions="o compression=zst
 
 The text after the separator is parsed with `shlex` as command arguments and appended to the Syncoid command for that dataset pair only. Because only the first `: ` separator is consumed, quoted argument values may themselves contain `: ` text without changing the destination dataset.
 
+### One source to several destinations
+
+To replicate the same source dataset to more than one destination, give each destination its own Syncoid `--identifier`:
+
+```text
+tank/data
+tank/data
+```
+
+```text
+backuppool/data: --identifier=local
+offsite/data: --identifier=offsite
+```
+
+Without it, Syncoid uses the same sync-snapshot name for both destinations (time to the second): if the second pair starts within one second of the first, it fails with `dataset already exists`, and each run prunes the other destination's incremental base so a later run fails. Syncerate logs a warning at startup, and the dry-run report shows it, when the same source appears in several pairs without a distinct `--identifier` (unless `--no-sync-snap` is used). It is a warning, not an error, so existing configurations keep running.
+
 ## Configuration file
 
 Syncerate uses TOML. The shipped complete example is:
@@ -361,7 +388,7 @@ The configuration is divided by responsibility:
 
 TOML Boolean values are native `true`/`false` values and must **not** be quoted. String-valued disable controls such as `Mail = "No"`, `PassWord = "No"`, `LogDestination = "No"`, and `SystemAction = "No"` remain strings because those options can also contain an address, passphrase, directory, or command.
 
-A complete configuration example (all 38 available options):
+A complete configuration example (all 40 available options):
 
 ```toml
 [backup]
@@ -417,6 +444,8 @@ ContinueWithoutResume = false
 RetryBrokenPipe = true
 BrokenPipeRetryCount = 1
 BrokenPipeRetryWaitSeconds = 10
+ContinueOnBrokenPipe = false
+BrokenPipeMaxDatasets = 0
 ```
 
 ## Configuration options
@@ -427,11 +456,13 @@ BrokenPipeRetryWaitSeconds = 10
 | `[backup]` | `BackupComment` | No | Optional description included in logs and email. TOML basic or multiline strings are supported. |
 | `[syncoid]` | `SourceListPath` | Yes | Path to the source dataset list. Relative paths are resolved from the current working directory. |
 | `[syncoid]` | `DestListPath` | Yes | Path to the destination dataset list. |
-| `[syncoid]` | `SyncoidCommand` | Yes | Non-empty Syncoid command template containing exactly one `SourceDataSet` and one `DestDataSet` placeholder. |
+| `[syncoid]` | `SyncoidCommand` | Yes | Non-empty Syncoid command template containing exactly one `SourceDataSet` and one `DestDataSet` placeholder. For scheduled runs prefer the absolute path (for example `/usr/sbin/syncoid`): cron uses `PATH=/usr/bin:/bin`, which does not contain the packaged Syncoid. A Syncoid that cannot be found ends the run with exit `2` and a message naming the PATH that was searched; a dry run reports whether the executable was found. |
 | `[runtime]` | `ContinueWithoutResume` | No | Boolean; defaults to `true`. Logs Syncoid's specific resume-unavailable warning and continues; `false` stops with exit `4`. |
 | `[runtime]` | `RetryBrokenPipe` | No | Boolean; defaults to `false`. Enables dataset-level ordinary Broken Pipe retries. |
 | `[runtime]` | `BrokenPipeRetryCount` | No | Non-negative integer; defaults to `1`. Number of retries after the initial affected attempt. |
 | `[runtime]` | `BrokenPipeRetryWaitSeconds` | No | Non-negative integer; defaults to `10`. Wait before each ordinary Broken Pipe retry. |
+| `[runtime]` | `ContinueOnBrokenPipe` | No | Boolean; defaults to `false`. When a dataset pair has exhausted its Broken Pipe retries: `false` stops the run (exit `2`); `true` skips that pair, continues the list and ends the run as failed (exit `2`). Only used with `RetryBrokenPipe = true`; otherwise a startup warning is logged. |
+| `[runtime]` | `BrokenPipeMaxDatasets` | No | Non-negative integer; defaults to `0` (no limit). With `ContinueOnBrokenPipe = true`, stop the run (exit `2`) once this many pairs have been skipped after Broken Pipe. Pairs that recovered on a retry do not count. Otherwise unused, with a startup warning. |
 | `[ssh]` | `PassWord` | Yes | String: `"No"`, `"Ask"`, or a literal SSH password/key passphrase. |
 | `[ssh]` | `UseSSHAgent` | No | Boolean; defaults to `false`. Enables an isolated per-run OpenSSH agent. |
 | `[ssh]` | `SSHAgentKeyLifetimeSeconds` | No | Positive integer; defaults to `3600`. |
@@ -462,7 +493,7 @@ BrokenPipeRetryWaitSeconds = 10
 | `[runtime]` | `SystemAction` | Yes | Trusted shell command run only after successful real replication, or string `"No"` to disable. Always skipped in dry-run. |
 | `[runtime]` | `ContinueOnMissingDataset` | No | Boolean; defaults to `false`. `false` records the first recognized missing dataset/pool and stops before the next pair. `true` records the failure and continues later pairs. **Either mode still ends in failure with exit `8` and failure reporting.** |
 
-The loader has a regression-audited schema containing exactly these 38 supported options. Tests compare the loader's actual option accesses to that schema and compare the shipped `example-Syncerate.toml` to the same schema, so a script option cannot be added without also being represented in the TOML example. Unknown extra TOML tables are ignored by startup-configuration logging; only known Syncerate tables are logged, and credential-like keys are suppressed.
+The loader has a regression-audited schema containing exactly these 40 supported options. Tests compare the loader's actual option accesses to that schema and compare the shipped `example-Syncerate.toml` to the same schema, so a script option cannot be added without also being represented in the TOML example. Unknown extra TOML tables are ignored by startup-configuration logging; only known Syncerate tables are logged, and credential-like keys are suppressed.
 
 `ContinueWithoutResume`, `RetryBrokenPipe`, `BrokenPipeRetryCount`, and `BrokenPipeRetryWaitSeconds` are runtime policy settings and must be placed under `[runtime]`. Syncerate rejects these names when they are left under `[syncoid]`, preventing a misplaced setting from being silently ignored and replaced by its fallback value.
 
@@ -897,9 +928,32 @@ When enabled, Syncerate watches Syncoid output case-insensitively for the text `
 
 1. Broken Pipe stops only the current Syncoid attempt.
 2. If that dataset still has retries available, Syncerate waits for `BrokenPipeRetryWaitSeconds` and retries the same dataset with the same command.
-3. If Broken Pipe continues after all configured retries, Syncerate stops the entire run with exit code `2`. It does not start later dataset pairs or run successful completion actions.
+3. If Broken Pipe continues after all configured retries, `ContinueOnBrokenPipe` decides what happens next (see below). By default Syncerate stops the entire run with exit code `2`. It does not start later dataset pairs or run successful completion actions.
 4. Enabled mail/MQTT error notifications are attempted even when success notifications are disabled.
 5. A successful retry allows normal processing to continue; every later dataset receives its own retry allowance.
+
+### Continue with the next dataset after Broken Pipe
+
+To keep the rest of the backup running when one dataset keeps failing with Broken Pipe, enable continuation:
+
+```toml
+[runtime]
+RetryBrokenPipe = true
+BrokenPipeRetryCount = 1
+BrokenPipeRetryWaitSeconds = 10
+ContinueOnBrokenPipe = true
+# Optional: give up on the whole run after this many skipped datasets (0 = no limit).
+BrokenPipeMaxDatasets = 3
+```
+
+With `ContinueOnBrokenPipe = true`:
+
+1. A dataset pair that exhausts its retries is recorded as skipped and logged to the terminal and the `.log`/`.err` files (`Broken Pipe retries exhausted for ...` and `Skipping this dataset pair and continuing ...`). Syncerate then starts the next pair.
+2. When the list has finished, the run is still a **failure with exit code `2`**, because the skipped pairs were not replicated. The error mail (subject `Error running Syncerate.py - Broken Pipe retries exhausted`) and the MQTT failure JSON list every skipped pair. `SystemAction` is not run, so a configured shutdown does not happen after an incomplete backup.
+3. `BrokenPipeMaxDatasets` limits how many pairs may be skipped. When the pair that reaches the limit is skipped, Syncerate stops the run with exit code `2` and does not start later pairs. Only pairs whose retries were all exhausted count; a pair that succeeded on a retry does not. `0` or omitting it means no limit.
+4. Other failures keep their own handling. A recognized missing dataset/pool still follows `ContinueOnMissingDataset`. If both occur, the run ends with exit code `8`, and the failure mail, log and MQTT list both the missing pairs and the pairs skipped after Broken Pipe. Out of space (exit `12`), authentication, connection and other fatal errors still stop the run at once.
+
+`ContinueOnBrokenPipe` and `BrokenPipeMaxDatasets` have no effect while `RetryBrokenPipe = false`. In that case Syncerate logs a startup warning and shows it in the dry-run report; it does not refuse to run. The dry-run report also includes a `Broken Pipe policy` line that describes the effective behavior.
 
 If a confirmed missing-dataset/pool error has already been observed, a following Broken Pipe is treated as a secondary symptom. Syncerate waits for that Syncoid process to finish and applies the missing-data exception below instead of retrying it.
 The retry count is never shared between datasets. This option does not retry authentication failures, non-warning missing-dataset errors, connection failures, or other nonzero Syncoid exits. Warning lines do not trigger retries. When the option is disabled or omitted, Broken Pipe is not given special retry handling; Syncerate waits for Syncoid's real exit status and applies the normal failure behavior.
@@ -1075,7 +1129,7 @@ For a preflight dataset-name mismatch (exit `1`), failure JSON additionally carr
 
 Only the extra/matching fields are illustrated here; the actual JSON retains all standard status fields and uses the existing configured MQTT status/error topic with `retain=false`.
 
-The `stderr` field is bounded to the last 4000 characters of relevant captured child/Syncoid output. The `warning` and `skipped_datasets` fields remain in the JSON schema for compatibility; current runs do not report exhausted Broken Pipe retries as success. A missing dataset/pool run is a real failure with exit code `8`. With `ContinueOnMissingDataset = false` (the default), Syncerate stops the configured list after the first recognized missing dataset/pool error. With `true`, it continues later pairs but still fails at the end. The JSON failure event includes each recorded source/destination pair and the matched ZFS/Syncoid text in `failed_datasets`.
+The `stderr` field is bounded to the last 4000 characters of relevant captured child/Syncoid output. Exhausted Broken Pipe retries are never reported as success. With `ContinueOnBrokenPipe = true`, the failure JSON lists each skipped pair in `skipped_datasets` and also in `failed_datasets` with the reason `Broken Pipe retries exhausted; dataset skipped.`, so automations that only read `failed_datasets` still see them. `warning` is only `true` on a successful run, so it stays `false` in these failure events. A missing dataset/pool run is a real failure with exit code `8`. With `ContinueOnMissingDataset = false` (the default), Syncerate stops the configured list after the first recognized missing dataset/pool error. With `true`, it continues later pairs but still fails at the end. The JSON failure event includes each recorded source/destination pair and the matched ZFS/Syncoid text in `failed_datasets`.
 
 Failure JSON is best-effort and never replaces the original Syncerate exit code. `SendMQTTOnSuccess = false` does not affect this path. If MQTT itself is the failing component, Syncerate does not recursively try to report that MQTT failure over MQTT. Errors before configuration is loaded cannot be published.
 
@@ -1191,7 +1245,7 @@ sudo zfs list -t snapshot
 | One or more missing-data failures were recorded | Return exit `8`, attempt enabled error mail/MQTT with failed pairs and reasons, and skip successful-run system actions. With continuation enabled, this happens after the remaining list completes; with it disabled, it happens immediately after the first recorded missing-data pair returns to the application layer. |
 | ZFS reports a definitive `cannot receive ...: out of space` or other supported non-warning ENOSPC diagnostic | Immediately stop the failed Syncoid process and its verified dedicated process group; return exit `12` without retrying or executing later dataset pairs. Attempt configured failure mail and/or MQTT regardless of success-notification switches. |
 | Authentication, connection, other recognized fatal errors, or unrelated nonzero exits | Stop the list; retain their error handling. |
-| Ordinary Broken Pipe retries are exhausted | Stop with exit `2`; attempt enabled error notifications. |
+| Ordinary Broken Pipe retries are exhausted | With `ContinueOnBrokenPipe = false` (default), stop with exit `2`; attempt enabled error notifications. With `true`, record the pair as skipped and continue later pairs, then fail with exit `2` (exit `8` if a missing dataset/pool was also recorded) and list the skipped pairs in failure mail/MQTT. `BrokenPipeMaxDatasets` stops the run once that many pairs were skipped. |
 
 ### Destination out-of-space failures
 
@@ -1201,7 +1255,7 @@ When one of these errors is detected, Syncerate captures the ZFS error and surro
 
 Before restarting a failed replication, investigate available destination pool/dataset space, quotas and reservations with `zpool list` and `zfs list -o name,used,avail,quota,refquota`. Make sufficient space available safely and verify any resumable receive state. Do not delete snapshots or reset an interrupted receive without understanding the recovery consequences.
 
-The missing-data exception requires specific runtime evidence. It recognizes complete English OpenZFS missing dataset/pool diagnostics from open/import operations, missing destination parents/pools during create operations, and explicit missing destinations reported by receive operations. Syncoid's `CRITICAL ERROR:` and property-query wrappers are supported. It also recognizes the exact disappeared-dataset skip warning, because Syncoid can emit that message without setting a nonzero exit code.
+The missing-data exception requires specific runtime evidence. It recognizes complete English OpenZFS missing dataset/pool diagnostics from open/import operations, missing destination parents/pools during create operations, and explicit missing destinations reported by receive operations. Syncoid's `CRITICAL ERROR:` and property-query wrappers are supported, as is the plain `ERROR:` prefix that Syncoid 2.2.0 (the version packaged in Ubuntu 24.04 and Debian 12) uses for a missing source dataset. It also recognizes the exact disappeared-dataset skip warning, because Syncoid can emit that message without setting a nonzero exit code.
 
 Generic “no datasets found” text, generic skip warnings, missing snapshots/bookmarks, and arbitrary text containing “does not exist” do **not** qualify. A recognized missing-data message does not suppress later authentication/connection errors or unrelated exits outside `0`, `1`, and `2` while Syncoid is still exiting normally. The one exception is the deliberate 5-second cleanup guard after a definitive non-warning missing-data diagnostic: if that already-failed Syncoid process does not exit, Syncerate terminates only that attempt so it cannot block every later dataset. Unknown/localized messages retain normal process-exit handling instead of being guessed as missing data.
 
@@ -1219,7 +1273,7 @@ The rules were checked against [Syncoid's implementation](https://github.com/jim
 | ---: | --- |
 | `0` | The dataset list completed and no fatal handled error was returned. Mail-command and system-action failures are currently logged rather than changing this code. |
 | `1` | Source/destination list validation failed; when comparable, all matching/mismatching entries and their reasons are recorded and reported through enabled mail/MQTT. No transfer begins. |
-| `2` | Script/configuration error or exhausted ordinary Broken Pipe retries. Syncoid can also return this code for an unrelated fatal error. |
+| `2` | Script/configuration error or exhausted ordinary Broken Pipe retries: either the run stopped at the first exhausted pair, or (`ContinueOnBrokenPipe = true`) one or more pairs were skipped, or `BrokenPipeMaxDatasets` was reached. Syncoid can also return this code for an unrelated fatal error. |
 | `4` | Syncoid reported unavailable resume support while `ContinueWithoutResume = false`. Other warning lines do not cause this exit. |
 | `5` | Password, authentication, or permission failure. |
 | `6` | Connection timed out. |
@@ -1263,6 +1317,8 @@ A dry-run JSON success is a planning report, so exclude `dry_run: true` reports 
 | `python3 -m unittest tests.test_mqtt_compatibility -v` | Check callback compatibility and every MQTT publisher using the installed Paho against a localhost fixture. If optional Paho is absent, only its three network tests are skipped. |
 | `python3 -m unittest tests.test_privacy_hygiene -v` | Check that tracked text files use only documentation-reserved or loopback IP addresses, images carry no metadata, the GitHub Pages layout has no hardcoded verification token, and `.gitignore` still protects secrets and local files. Reads local files only. |
 | `python3 -m unittest tests.test_review_regressions -v` | Check the 0.4.56 review fixes: live counters for in-progress pairs, live result published before `SystemAction`, valid Home Assistant `default_entity_id`s, tolerance of non-UTF-8 child output and BOM-prefixed lists, UTF-8 log files, bounded progress buffering, and the success-mail delay rule. Uses short local child processes only. |
+| `python3 -m unittest tests.test_sandbox_findings -v` | Check the 0.4.57 sandbox-audit fixes without ZFS: the one-source-to-several-destinations warning, Syncoid 2.2.0's `ERROR:`-prefixed missing source is a missing-dataset failure (and unrelated `ERROR:` lines are not), and a Syncoid executable that is not on PATH gives a clear error and a dry-run warning. |
+| `sudo SYNCERATE_SANDBOX_CONFIRM=yes tests/sandbox/run_sandbox_tests.sh` | Optional end-to-end suite against real ZFS pools, Sanoid/Syncoid and OpenSSH; disposable machines only (see `tests/sandbox/README.md`). |
 | `sudo zfs create tank/Syncerate-Test` / `sudo touch /tank/Syncerate-Test/testfile` | Create the disposable test dataset and its test file for the first-run example. |
 | `sudo zfs list` / `sudo zfs list -t snapshot` | Inspect datasets and snapshots after testing. |
 | `zpool list` / `zfs list -o name,used,avail,quota,refquota` | Inspect capacity, available space and quotas after an out-of-space failure. |

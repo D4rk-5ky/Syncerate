@@ -33,10 +33,17 @@ class NotificationTests(unittest.TestCase):
         patcher = mock.patch.dict("sys.modules", {"paho": paho, "paho.mqtt": mqtt})
         patcher.start()
         self.addCleanup(patcher.stop)
+        # main() takes its real per-TOML lock beside config_path. Keep that
+        # lock file in a private temporary folder, never in the current
+        # working directory (fixed in 0.4.60: it leaked test.toml.lock).
+        config_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(config_dir.cleanup)
+        self.config_path = str(Path(config_dir.name) / "test.toml")
 
     def mqtt_config(self, **overrides):
         """Provide valid broker/topics with inert test defaults."""
 
+        overrides.setdefault("config_path", self.config_path)
         return make_config(
             broker_address="broker.example.test",
             broker_port=1883,

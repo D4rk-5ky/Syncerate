@@ -16,6 +16,61 @@ The patch number rolls over as follows:
 
 It must never become `0.0.100`.
 
+## 0.4.60 — 2026-12-17
+
+Previous version: `0.4.59`.
+
+Test-suite fix only. No application behaviour, configuration option, command-line flag or exit code changed.
+
+- Bug fix (tests): three tests in `tests/test_notifications.py` ran `main()` with a configuration whose path was the relative `test.toml`. `main()` takes its real per-TOML lock beside that path, so each test run left a `test.toml.lock` file in the folder the suite was started from, usually the project folder. The file was gitignored and harmless, but it could end up in a hand-made archive and made test runs leave state behind. `NotificationTests.mqtt_config()` now places the configuration path in a private temporary folder for each test.
+- Tests: new `tests/test_suite_hygiene.py` runs every normal test module that calls `main()` or the CLI in a child process started in an empty temporary folder, and requires that folder to stay empty. It fails on 0.4.59 (`['test.toml.lock'] != []`) and passes on 0.4.60. The normal suite now has 240 tests.
+- Documentation: `commented_code_map.md` (the new test module and the changed test helper) and this file.
+- Version: advanced source, build-script expectation and packaging-test expectation by exactly 0.0.1 to `0.4.60`, and rebuilt `dist/Syncerate` with the pinned build requirements.
+
+## 0.4.59 — 2026-12-17
+
+Previous version: `0.4.58`.
+
+Requested feature: after a dataset pair has used all its Broken Pipe retries, Syncerate can continue with the next pair. An optional limit stops the run after a set number of such pairs.
+
+- Added `[runtime] ContinueOnBrokenPipe` (Boolean, default `false`). With `true` and `RetryBrokenPipe = true`, a pair that exhausts its Broken Pipe retries is recorded as skipped and the list continues with the next pair. The run still ends as a **failure with exit code `2`**, because the skipped pairs were not replicated. Failure mail (new subject `Error running Syncerate.py - Broken Pipe retries exhausted`), MQTT failure JSON and the live monitor report it, and `SystemAction` is not run. The default `false` keeps the 0.4.58 behaviour of stopping the whole run at the first exhausted pair, so existing configurations are unchanged.
+- Added `[runtime] BrokenPipeMaxDatasets` (non-negative integer, default `0` = no limit). With `ContinueOnBrokenPipe = true`, the run stops with exit code `2` once this many pairs have been skipped after Broken Pipe, and later pairs are not started. Only pairs whose retries were all exhausted count; a pair that succeeded on a retry does not.
+- Every step is written to the terminal and to the `.log`/`.err` files as before: `Broken Pipe retries exhausted for ...`, `Skipping this dataset pair and continuing ...` (or `stopping the run` at the limit), and at the end the list of skipped pairs and the exit code. The final run summary counts skipped pairs as failed.
+- If a recognized missing dataset/pool is also recorded, the run keeps its more specific exit code `8`. Its message, log, mail and MQTT `failed_datasets` also list the pairs skipped after Broken Pipe. Out of space (exit `12`), authentication, connection and other fatal errors still stop the run at once.
+- MQTT JSON: on these failures, each skipped pair is listed in `skipped_datasets` and also in `failed_datasets` with the reason `Broken Pipe retries exhausted; dataset skipped.` `warning` is now only `true` on a successful run. No earlier run could set it on a failure, because the skipped-pair list was never filled in 0.4.58.
+- Configuration safety: both options are validated (wrong type or a negative value is a configuration error, exit 2, before any work). Setting them where they have no effect, such as `ContinueOnBrokenPipe = true` with `RetryBrokenPipe = false`, logs a startup **warning** and shows it in the dry-run report; it does not refuse to run. The dry-run report has a new `Broken Pipe policy` line.
+- Reused the success-path skipped-pair list (`ReplicationSummary.broken_pipe_failed_datasets`), unused since retry exhaustion became fatal. Added `broken_pipe_policy_text()`, `broken_pipe_policy_warnings()` and `_skip_broken_pipe_pair()` in `syncoid_runner.py`, `format_broken_pipe_failures()` in `logging_setup.py`, a `broken_pipe` error kind in `app.py`, and a Broken Pipe failure branch in `MailTo()`.
+- Tests: new `tests/test_broken_pipe_continuation.py` (12 tests, real child processes; includes a run of `Syncerate.py` as a child with a short `PATH`, no TTY, closed stdin, C locale, invalid UTF-8 output and folders with spaces). Eleven fail on 0.4.58 and pass on 0.4.59; one is a labelled guard test for the unchanged default. Schema guard counts updated from 38 to 40 options. Two new sandbox scenarios (37 in total) drop every SSH attempt of one pair on real ZFS: one checks that the next pair still replicates byte-identically, the other that `BrokenPipeMaxDatasets = 1` stops the run. They were written but not run for this release.
+- Documentation: README (new options, a "Continue with the next dataset after Broken Pipe" section, failure table, exit codes, MQTT JSON note, dry-run report), `config/example-Syncerate.toml` (both options with all values explained), `commented_code_map.md`, `tests/sandbox/README.md` and this file.
+- Version: advanced source, build-script expectation and packaging-test expectation by exactly 0.0.1 to `0.4.59`, and rebuilt `dist/Syncerate` with the pinned build requirements.
+
+## 0.4.58 — 2026-12-06
+
+Previous version: `0.4.57`.
+
+Fix for building and testing from a project folder whose path contains spaces (for example `~/Source/3 - my copy/Syncerate`). No application behaviour, configuration option, command-line flag or exit code changed.
+
+- Bug fix: `build-pyinstaller.sh` ran the freshly built executable for its `--version` check as an unquoted `$EXECUTABLE`, so a project path with spaces was split into words and the build ended with `No such file or directory` after PyInstaller had already succeeded. The executable is now quoted. A ShellCheck run (0.9.0) found no other quoting problems; ShellCheck does not report an unquoted variable used as the command name, so a dedicated test now checks every shell script for that.
+- Tests: `tests/test_packaging.py` now also runs the build wrapper (with its fake PyInstaller) from a folder whose path contains spaces, asserts the quoted version check, and statically rejects `$VAR ...` / `$($VAR ...)` command words in every shell script.
+- Test fix: the privacy test skipped only virtual environments named `venv`/`.venv`, so a venv with another name inside the project (such as `venv with spaces`) had its third-party packages scanned and failed the test. Virtual environments are now recognised by their `pyvenv.cfg` marker, with a regression test.
+- Sandbox: the fake `mail` command used the Python interpreter path as its `#!` line, which cannot contain spaces; it is now a small `/bin/sh` launcher that quotes the path. Configuration, lists and logs can be placed in a sub-folder, and a new scenario runs Syncerate with its TOML, dataset lists and `LogDestination` in a folder with spaces (35 scenarios). `SYNCERATE_SANDBOX_DIR` itself must not contain whitespace (it is written into `sshd_config`); both scripts now say so clearly. Teardown waits for a zfs-fuse daemon it started to exit, and setup waits out a daemon that is still shutting down, so an immediate teardown-then-setup no longer fails with "ZFS is not responding".
+- Verified from a folder named like the reported one, with the virtual environment inside it: the real PyInstaller build succeeds, all 227 normal tests pass, and all 35 sandbox scenarios pass with both the Python source and that executable.
+- Version: advanced source, build-script expectation and packaging-test expectation by exactly 0.0.1 to `0.4.58`, and rebuilt `dist/Syncerate`.
+
+## 0.4.57 — 2026-12-06
+
+Previous version: `0.4.56`.
+
+Sandbox audit release: Syncerate was run end-to-end against real ZFS pools, Sanoid/Syncoid 2.2.0 and a real OpenSSH server. No configuration option, command-line flag, exit-code meaning or safety policy changed.
+
+- Bug fix: Syncoid 2.2.0 (the version packaged in Ubuntu 24.04 and Debian 12) reports a missing source dataset as `ERROR: cannot open '...': dataset does not exist`. Only the `CRITICAL ERROR:` prefix was recognized, so a missing source ended as an unknown Syncoid crash (exit 2) instead of exit 8, the failure was not listed as a missing dataset, and `ContinueOnMissingDataset = true` was ignored (later pairs never ran). The plain `ERROR:` prefix is now accepted; the rest of the line must still be a definitive missing-dataset/pool diagnostic.
+- Bug fix: when the Syncoid executable could not be started (for example `syncoid` under cron's `PATH=/usr/bin:/bin`, which lacks `/usr/sbin`), the run ended with "Unhandled script error" and a Python traceback. It now ends with exit 2 and a clear message naming the searched PATH and the absolute-path fix. The dry-run report shows whether the Syncoid executable was found (informational; the dry run itself still succeeds).
+- New warning: replicating one source dataset to several destinations without a distinct Syncoid `--identifier` per destination failed on real ZFS (sync snapshot names collide within one second: `dataset already exists`; and each run pruned the other destination's incremental base). Syncerate now logs a warning at startup and shows it in the dry-run report, unless distinct identifiers or `--no-sync-snap` are used. It is a warning, not an error, so existing configurations keep running. README documents the per-destination `--identifier` fix.
+- Tests: added `tests/sandbox/` with an optional end-to-end suite (34 scenarios) and the environment script that creates two (plus one small) file-backed ZFS pools, Sanoid/Syncoid and a private sshd on 127.0.0.1; it uses kernel ZFS when available and otherwise zfs-fuse. All 34 pass with both the Python source and the rebuilt executable. Teardown retries busy pools and always completes the remaining cleanup. The normal `python3 -m unittest discover -s tests` suite does not discover it, and the tests skip themselves unless the sandbox is set up.
+- Tests: added `tests/test_sandbox_findings.py` (8 tests) and two exact Syncoid 2.2.0 messages to `tests/test_syncoid_runner.py`, so all three findings are also covered in the normal suite without ZFS.
+- Documentation: README (sandbox suite, absolute `SyncoidCommand` path for scheduled runs, Syncoid 2.2.0 message format, test command table), `tests/sandbox/README.md`, `commented_code_map.md` (new functions, the widened pattern, every sandbox script and function) and this file.
+- Version: advanced source, build-script expectation and packaging-test expectation by exactly 0.0.1 to `0.4.57`, and rebuilt the Linux x86-64 standalone `dist/Syncerate` from this source with the pinned build requirements.
+
 ## 0.4.56 — 2026-12-06
 
 Previous version: `0.4.55`.
