@@ -456,6 +456,61 @@ class ZfsFailureTests(SandboxTestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("RetryBrokenPipe is disabled", result.stdout)
 
+    def broken_pipe_continue_run(self, max_datasets):
+        """Drop every SSH attempt of the first pair; the second pair is never touched."""
+        c = self.case
+        ds = c.dataset("cpipe", 24, files=2)
+        later = c.dataset("clater", 1)
+        marker = c.dir / "action-ran"
+        runtime = "RetryBrokenPipe = true\nBrokenPipeRetryCount = 1\nContinueOnBrokenPipe = true"
+        if max_datasets:
+            runtime += f"\nBrokenPipeMaxDatasets = {max_datasets}"
+        c.write_config([(ds, f"{c.dst}/cpipe"), (later, f"{c.dst}/clater")],
+                       mail="ops@example.test", system_action=f"touch {marker}", runtime=runtime,
+                       syncoid=f"syncoid --source-bwlimit=2m {ssh_options()} SourceDataSet root@{SSH_HOST}:DestDataSet")
+        drops = []
+        done = threading.Event()
+        target = f"{c.dst}/cpipe"
+
+        def keep_dropping():
+            while not done.is_set():
+                if not wait_for(lambda: done.is_set() or bool(ssh_transport_pids(target)), 60):
+                    continue
+                if done.is_set():
+                    return
+                time.sleep(1)
+                if drop_ssh_transport(target):
+                    drops.append(1)
+                wait_for(lambda: done.is_set() or not ssh_transport_pids(target), 30)
+
+        killer = threading.Thread(target=keep_dropping)
+        killer.start()
+        try:
+            result = c.run()
+        finally:
+            done.set()
+            killer.join()
+        self.assertGreaterEqual(len(drops), 2, "both attempts of the first pair must be interrupted")
+        return c, later, marker, result
+
+    def test_exhausted_broken_pipe_skips_pair_and_continues(self):
+        c, later, marker, result = self.broken_pipe_continue_run(max_datasets=0)
+        self.assertExit(result, 2)
+        self.assertIn("Skipping this dataset pair and continuing", result.stdout)
+        self.assertEqual(tree_digest(later), tree_digest(f"{c.dst}/clater"))
+        self.assertIn("Completed datasets :   1", result.stdout)
+        self.assertIn("Failed datasets  :   1", result.stdout)
+        self.assertFalse(marker.exists(), "SystemAction must not run after a skipped pair")
+        self.assertIn("Broken Pipe retries exhausted", result.mails[0]["argv"][1])
+        self.assertIn(f"- {c.src}/cpipe -> {c.dst}/cpipe", result.mails[0]["body"])
+
+    def test_broken_pipe_max_datasets_stops_the_run(self):
+        c, later, marker, result = self.broken_pipe_continue_run(max_datasets=1)
+        self.assertExit(result, 2)
+        self.assertIn("BrokenPipeMaxDatasets = 1", result.stdout)
+        self.assertEqual(datasets_below(f"{c.dst}/clater"), [])
+        self.assertFalse(marker.exists())
+
 
 class SafetyTests(SandboxTestCase):
 

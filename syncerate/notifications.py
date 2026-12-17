@@ -8,9 +8,13 @@ from typing import Any, Optional
 
 from .errors import (
     EXIT_BACKUP_LOCKED, EXIT_LOCK_ERROR, EXIT_DATASET_MISSING, EXIT_MQTT_ERROR,
-    EXIT_OK, EXIT_OUT_OF_SPACE, SyncerateError,
+    EXIT_OK, EXIT_OUT_OF_SPACE, EXIT_SCRIPT_ERROR, SyncerateError,
 )
-from .logging_setup import format_final_run_summary, format_missing_dataset_failures
+from .logging_setup import (
+    format_broken_pipe_failures,
+    format_final_run_summary,
+    format_missing_dataset_failures,
+)
 from .datasets import format_dataset_validation_report
 from .models import AppConfig, DatasetPair, DatasetValidationReport, ReplicationSummary, RunContext
 
@@ -318,6 +322,13 @@ def MailTo(
             + failure_text
             + "\n\n"
         )
+        if ReplicationSummaryData.has_broken_pipe_warning:
+            body += (
+                "Dataset pairs skipped after exhausting their Broken Pipe retries "
+                "(ContinueOnBrokenPipe):\n"
+                + format_broken_pipe_failures(ReplicationSummaryData)
+                + "\n\n"
+            )
         body += inline_failure_logs()
 
         if logging_enabled:
@@ -340,6 +351,55 @@ def MailTo(
                 body,
                 recipient,
             )
+
+        WasMailSent(mail_exit_code, stderr_output, logger)
+        return
+
+    if (
+        Exit_Code == EXIT_SCRIPT_ERROR
+        and ReplicationSummaryData is not None
+        and ReplicationSummaryData.has_broken_pipe_warning
+    ):
+        subject_base = dry_run_subject_prefix + "Error running Syncerate.py - Broken Pipe retries exhausted"
+        limit = app_config.broken_pipe_max_datasets
+        skipped = len(ReplicationSummaryData.broken_pipe_failed_datasets)
+        if limit and skipped >= limit:
+            policy_text = (
+                "ContinueOnBrokenPipe was enabled, so Syncerate skipped each dataset "
+                "pair whose Broken Pipe retries were exhausted, until "
+                f"BrokenPipeMaxDatasets = {limit} skipped pair(s) was reached. "
+                "Syncerate then stopped the run; later dataset pairs were not started. "
+            )
+        else:
+            policy_text = (
+                "ContinueOnBrokenPipe was enabled, so Syncerate skipped each dataset "
+                "pair whose Broken Pipe retries were exhausted and continued with the "
+                "remaining dataset pairs. "
+            )
+        body = (
+            summary_header(ReplicationSummaryData)
+            + policy_text
+            + "The run is marked failed with exit code 2 because the skipped pairs "
+            + "were not replicated. SystemAction was not run.\n\n"
+            + (f"Failure reason: {ErrorMessage}\n\n" if ErrorMessage else "")
+            + "Skipped dataset pairs:\n"
+            + format_broken_pipe_failures(ReplicationSummaryData)
+            + "\n\n"
+        )
+        body += inline_failure_logs()
+        if logging_enabled:
+            assert log_file is not None
+            assert error_file is not None
+            subject = subject_base + " (Attaching logs)"
+            attachment_files = [log_file, error_file]
+            if output_file is not None and os.path.isfile(output_file):
+                attachment_files.append(output_file)
+            mail_exit_code, stderr_output = send_mail(
+                subject, body, recipient, attachment_files,
+            )
+        else:
+            subject = subject_base + " (Logs Disabled)"
+            mail_exit_code, stderr_output = send_mail(subject, body, recipient)
 
         WasMailSent(mail_exit_code, stderr_output, logger)
         return
@@ -521,6 +581,16 @@ def build_mqtt_status_payload(
             }
             for failure in replication_summary.missing_dataset_failures
         ]
+        # Home Assistant consumers read failed_datasets for failure reasons;
+        # pairs skipped after Broken Pipe were not replicated either.
+        failed_datasets.extend(
+            {
+                "source": pair.source,
+                "destination": pair.destination,
+                "reason": "Broken Pipe retries exhausted; dataset skipped.",
+            }
+            for pair in replication_summary.broken_pipe_failed_datasets
+        )
 
     payload = {
         "status": status,
@@ -533,7 +603,8 @@ def build_mqtt_status_payload(
         "exit_code": int(exit_code),
         "error": error_message or "",
         "stderr": stderr_text or "",
-        "warning": bool(broken_pipe_warning),
+        # "warning" marks a non-fatal condition on a successful run only.
+        "warning": bool(success and broken_pipe_warning),
         "skipped_datasets": skipped_datasets,
         "failed_datasets": failed_datasets,
     }

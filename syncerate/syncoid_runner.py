@@ -19,6 +19,7 @@ from typing import Any, Callable, Optional, Sequence
 import pexpect
 
 from .config import validate_syncoid_command_template
+from .logging_setup import format_broken_pipe_failures
 from .errors import (
     EXIT_CONNECTION_REFUSED,
     EXIT_CONNECTION_TIMEOUT,
@@ -981,7 +982,9 @@ def format_dry_run_report(
         f"Failure email        :   {'enabled' if failure_mail else 'disabled'}",
         f"Failure MQTT         :   {'enabled' if failure_mqtt else 'disabled'}",
         f"Syncoid executable   :   {executable_text}",
+        f"Broken Pipe policy   :   {broken_pipe_policy_text(app_config)}",
         *(f"WARNING              :   {warning}" for warning in shared_source_warnings(app_config, dataset_pairs)),
+        *(f"WARNING              :   {warning}" for warning in broken_pipe_policy_warnings(app_config)),
         "",
         "Planned Syncoid commands:",
     ]
@@ -1576,6 +1579,103 @@ def ssh_command(
         missing_dataset_cleanup_forced=missing_dataset_cleanup_forced,
     )
 
+def broken_pipe_policy_text(app_config: AppConfig) -> str:
+    """Describe the effective ordinary Broken Pipe policy in one line."""
+
+    if not app_config.retry_broken_pipe:
+        return "disabled (RetryBrokenPipe = false)"
+    retries = app_config.broken_pipe_retry_count
+    retry_text = (
+        f"retry each dataset {retries} time(s), "
+        f"{app_config.broken_pipe_retry_wait_seconds} s apart"
+        if retries
+        else "no retries"
+    )
+    if not app_config.continue_on_broken_pipe:
+        return f"{retry_text}; then stop the run (exit 2)"
+    limit = app_config.broken_pipe_max_datasets
+    limit_text = (
+        f"stop the run (exit 2) once {limit} dataset(s) have been skipped"
+        if limit
+        else "no limit on skipped datasets"
+    )
+    return (
+        f"{retry_text}; then skip that dataset and continue ({limit_text}); "
+        "any skipped dataset makes the run fail with exit 2"
+    )
+
+
+def broken_pipe_policy_warnings(app_config: AppConfig) -> list[str]:
+    """Warn about Broken Pipe options that have no effect with the current settings.
+
+    These are warnings, not configuration errors, so an existing TOML file that
+    carries an unused option keeps running exactly as before.
+    """
+
+    warnings: list[str] = []
+    if app_config.continue_on_broken_pipe and not app_config.retry_broken_pipe:
+        warnings.append(
+            "ContinueOnBrokenPipe = true has no effect because RetryBrokenPipe = false. "
+            "Without RetryBrokenPipe, Broken Pipe gets no special handling and "
+            "Syncoid's real exit status decides the result. Set RetryBrokenPipe = true "
+            "to retry and then skip affected datasets."
+        )
+    if app_config.broken_pipe_max_datasets and not (
+        app_config.retry_broken_pipe and app_config.continue_on_broken_pipe
+    ):
+        warnings.append(
+            f"BrokenPipeMaxDatasets = {app_config.broken_pipe_max_datasets} has no effect "
+            "unless both RetryBrokenPipe = true and ContinueOnBrokenPipe = true. "
+            "Without ContinueOnBrokenPipe the first dataset that exhausts its Broken Pipe "
+            "retries already stops the run."
+        )
+    return warnings
+
+
+def _skip_broken_pipe_pair(
+    app_config: AppConfig,
+    dataset_pair: DatasetPair,
+    summary: ReplicationSummary,
+    logger: logging.Logger,
+) -> bool:
+    """Record a pair whose Broken Pipe retries ran out; return True to continue.
+
+    Returns False when BrokenPipeMaxDatasets has been reached, so the caller
+    stops the run instead of starting the next pair.
+    """
+
+    summary.broken_pipe_failed_datasets.append(dataset_pair)
+    skipped = len(summary.broken_pipe_failed_datasets)
+    limit = app_config.broken_pipe_max_datasets
+
+    logger.error("")
+    logger.error("----------")
+    logger.error("")
+    logger.error(
+        "Broken Pipe retries exhausted for %s -> %s after %s retries.",
+        dataset_pair.source,
+        dataset_pair.destination,
+        app_config.broken_pipe_retry_count,
+    )
+    if limit and skipped >= limit:
+        logger.error(
+            "This is skipped dataset %s of BrokenPipeMaxDatasets = %s; stopping the run.",
+            skipped,
+            limit,
+        )
+        logger.error("")
+        return False
+
+    logger.error(
+        "Skipping this dataset pair and continuing because ContinueOnBrokenPipe is enabled "
+        "(skipped so far: %s%s). The run will end as failed with exit code 2.",
+        skipped,
+        f" of at most {limit}" if limit else "",
+    )
+    logger.error("")
+    return True
+
+
 def run_replications(
     app_config: AppConfig,
     run_context: RunContext,
@@ -1679,6 +1779,24 @@ def run_replications(
                     logger.warning("")
                     time.sleep(app_config.broken_pipe_retry_wait_seconds)
                     continue
+
+                if app_config.continue_on_broken_pipe:
+                    keep_going = _skip_broken_pipe_pair(
+                        app_config, dataset_pair, summary, logger
+                    )
+                    if progress_callback is not None:
+                        progress_callback("failed", dataset_pair, summary)
+                    if keep_going:
+                        break
+                    skipped = len(summary.broken_pipe_failed_datasets)
+                    raise SyncerateError(
+                        f"{skipped} dataset pair(s) were skipped after exhausting their "
+                        "Broken Pipe retries, reaching BrokenPipeMaxDatasets = "
+                        f"{app_config.broken_pipe_max_datasets}; stopping the run.",
+                        EXIT_SCRIPT_ERROR,
+                        kind="broken_pipe",
+                        child_before=format_broken_pipe_failures(summary),
+                    )
 
                 raise SyncerateError(
                     "Broken Pipe retries exhausted for "

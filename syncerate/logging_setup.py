@@ -171,6 +171,16 @@ def format_missing_dataset_failures(replication_summary: ReplicationSummary) -> 
     return "\n".join(lines)
 
 
+def format_broken_pipe_failures(replication_summary: ReplicationSummary) -> str:
+    """Return a readable list of pairs skipped after exhausting Broken Pipe retries."""
+
+    return "\n".join(
+        f"- {pair.source} -> {pair.destination}\n"
+        "  Broken Pipe retries exhausted; dataset skipped."
+        for pair in replication_summary.broken_pipe_failed_datasets
+    )
+
+
 def format_final_run_summary(
     app_config: Optional[AppConfig],
     elapsed_seconds: float,

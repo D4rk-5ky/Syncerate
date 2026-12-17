@@ -16,6 +16,7 @@ from .logging_setup import (
     create_run_context,
     get_console_logger,
     get_logger,
+    format_broken_pipe_failures,
     format_missing_dataset_failures,
     log_startup_configuration,
     log_final_run_summary,
@@ -28,6 +29,7 @@ from .notifications import (
     send_mqtt_messages,
 )
 from .syncoid_runner import (
+    broken_pipe_policy_warnings,
     format_dry_run_report,
     private_ssh_agent,
     resolve_password,
@@ -75,6 +77,17 @@ def log_syncerate_error(
         if error.child_before:
             logger.error("")
             logger.error("Failed dataset pairs:")
+            logger.error(error.child_before)
+        logger.error("")
+        logger.error("This is the script exit code: %s", error.exit_code)
+
+    elif error.kind == "broken_pipe":
+        logger.error("One or more Syncoid dataset pairs were skipped after exhausting their Broken Pipe retries")
+        if error.message:
+            logger.error(error.message)
+        if error.child_before:
+            logger.error("")
+            logger.error("Skipped dataset pairs:")
             logger.error(error.child_before)
         logger.error("")
         logger.error("This is the script exit code: %s", error.exit_code)
@@ -304,6 +317,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         dataset_pairs = load_dataset_pairs(app_config, logger)
         for warning in shared_source_warnings(app_config, dataset_pairs):
             logger.warning("%s", warning)
+        for warning in broken_pipe_policy_warnings(app_config):
+            logger.warning("%s", warning)
         # Keep this object across runner exceptions so the failure email can
         # report completed, failed and untouched dataset pairs accurately.
         replication_summary = ReplicationSummary(total_datasets=len(dataset_pairs))
@@ -352,11 +367,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
         if replication_summary.has_missing_dataset_failure:
             failure_details = format_missing_dataset_failures(replication_summary)
+            message = (
+                f"{len(replication_summary.missing_dataset_failures)} dataset pair(s) "
+                "failed because a ZFS dataset or pool was missing."
+            )
+            if replication_summary.has_broken_pipe_warning:
+                # Exit 8 stays the more specific code; the Broken Pipe skips
+                # are still listed so no failed pair is hidden.
+                failure_details += (
+                    "\n\nSkipped after exhausting Broken Pipe retries:\n"
+                    + format_broken_pipe_failures(replication_summary)
+                )
+                message += (
+                    f" {len(replication_summary.broken_pipe_failed_datasets)} other "
+                    "dataset pair(s) were skipped after exhausting their Broken Pipe retries."
+                )
             raise SyncerateError(
-                f"{len(replication_summary.missing_dataset_failures)} dataset pair(s) failed because a ZFS dataset or pool was missing.",
+                message,
                 EXIT_DATASET_MISSING,
                 kind="dataset_missing",
                 child_before=failure_details,
+            )
+        if replication_summary.has_broken_pipe_warning:
+            # ContinueOnBrokenPipe finished the list, but skipped pairs were
+            # not replicated: report failure and skip SystemAction.
+            raise SyncerateError(
+                f"{len(replication_summary.broken_pipe_failed_datasets)} dataset pair(s) "
+                "were skipped after exhausting their Broken Pipe retries; the remaining "
+                "dataset list was completed.",
+                EXIT_SCRIPT_ERROR,
+                kind="broken_pipe",
+                child_before=format_broken_pipe_failures(replication_summary),
             )
 
         runtime_seconds = time.monotonic() - started_at
