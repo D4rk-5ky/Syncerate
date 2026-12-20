@@ -35,6 +35,9 @@ class AppConfig:
     # 0 means no limit on how many pairs may be skipped after Broken Pipe.
     broken_pipe_max_datasets: int = 0
     continue_on_missing_dataset: bool = False
+    # Syncoid's "Target ... exists but has no snapshots matching with ...!"
+    # refusal. False keeps the historical stop-the-run behaviour.
+    continue_on_no_matching_snapshots: bool = False
     continue_without_resume: bool = True
     broker_address: str = ""
     broker_port: int = 1883
@@ -118,6 +121,8 @@ class SyncoidAttemptResult:
     missing_dataset_or_pool_detected: bool = False
     missing_dataset_or_pool_messages: tuple[str, ...] = ()
     missing_dataset_cleanup_forced: bool = False
+    no_matching_snapshots_detected: bool = False
+    no_matching_snapshots_messages: tuple[str, ...] = ()
     transferred_bytes: int = 0
     transfer_measurement_complete: bool = True
 
@@ -143,6 +148,14 @@ class MissingDatasetFailure:
     messages: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class NoMatchingSnapshotsFailure:
+    """One dataset pair Syncoid refused because source and target share no snapshot."""
+
+    dataset_pair: DatasetPair
+    messages: tuple[str, ...]
+
+
 @dataclass
 class ReplicationSummary:
     """Aggregate conditions collected while processing the dataset list."""
@@ -151,6 +164,9 @@ class ReplicationSummary:
     # ContinueOnBrokenPipe is enabled. Kept in run order.
     broken_pipe_failed_datasets: list[DatasetPair] = field(default_factory=list)
     missing_dataset_failures: list[MissingDatasetFailure] = field(default_factory=list)
+    # Pairs where Syncoid refused to replicate because the existing target has
+    # no snapshot in common with the source. Kept in run order.
+    no_matching_snapshot_failures: list[NoMatchingSnapshotsFailure] = field(default_factory=list)
     transferred_bytes: int = 0
     transfer_measurement_complete: bool = True
     # None means the source/destination list could not be validated yet.
@@ -177,3 +193,9 @@ class ReplicationSummary:
         """Return True when at least one pair failed on a missing dataset or pool."""
 
         return bool(self.missing_dataset_failures)
+
+    @property
+    def has_no_matching_snapshot_failure(self) -> bool:
+        """Return True when Syncoid refused at least one pair for lack of a common snapshot."""
+
+        return bool(self.no_matching_snapshot_failures)

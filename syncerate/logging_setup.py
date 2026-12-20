@@ -171,6 +171,21 @@ def format_missing_dataset_failures(replication_summary: ReplicationSummary) -> 
     return "\n".join(lines)
 
 
+def format_no_matching_snapshot_failures(replication_summary: ReplicationSummary) -> str:
+    """Return a readable list of pairs Syncoid refused for lack of a common snapshot."""
+
+    lines: list[str] = []
+    for failure in replication_summary.no_matching_snapshot_failures:
+        pair = failure.dataset_pair
+        lines.append(f"- {pair.source} -> {pair.destination}")
+        if failure.messages:
+            for message in failure.messages:
+                lines.append(f"  {message}")
+        else:
+            lines.append("  Syncoid found no snapshot in common between source and target.")
+    return "\n".join(lines)
+
+
 def format_broken_pipe_failures(replication_summary: ReplicationSummary) -> str:
     """Return a readable list of pairs skipped after exhausting Broken Pipe retries."""
 

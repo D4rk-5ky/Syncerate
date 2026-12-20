@@ -16,6 +16,19 @@ The patch number rolls over as follows:
 
 It must never become `0.0.100`.
 
+## 0.4.61 — 2026-12-20
+
+Previous version: `0.4.60`.
+
+- Added (configuration): optional `[runtime].ContinueOnNoMatchingSnapshots` (native Boolean, default `false`). It applies when Syncoid refuses a pair with `Target <destination> exists but has no snapshots matching with <source>!` ("Cowardly refusing to destroy your existing target") and exits 2. With `true`, Syncerate records the pair as failed and continues with the next pair; when the list has finished the run still fails with exit code `2`, the new failure mail (`Error running Syncerate.py - Target has no matching snapshots`) and the MQTT JSON `failed_datasets` list every refused pair with Syncoid's message, the legacy retained MQTT success message is not sent, and `SystemAction` does not run. Nothing is destroyed in either mode.
+- Bug fix: up to 0.4.60 this refusal was reported as an "unknown Syncoid crash" and always stopped the whole dataset list, so one diverged destination prevented every later pair from being backed up. The failure mail and MQTT JSON did not say which pair was refused or why.
+- Changed (reporting, option omitted or `false`): the stop, exit code `2`, error kind and mail subject (`Syncoid error occurred`) are unchanged, but the log names the refusal, the mail body lists the refused pair with Syncoid's message and how to fix it, and the MQTT JSON `failed_datasets` now contains that pair. A mail for a later failure in the same run (for example exit `8`) also lists refused pairs.
+- Detection: matches Syncoid's exact wording, checked against upstream Syncoid 2.2.0 (one `CRITICAL ERROR: Target ...` line on standard output) and 2.3.0 (`CRITICAL ERROR:` followed by a tab-indented `Target ...` line on standard error), and reproduced with the Debian/Ubuntu `sanoid 2.3.0-1` package. Only the full sentence together with Syncoid's exit status `2` qualifies; recursive child refusals and an unterminated final line are recognized. If a missing dataset/pool is reported by the same Syncoid process, `ContinueOnMissingDataset` still decides, and the pair is reported under both reasons.
+- Configuration compatibility: existing TOML files need no change; omitting the option keeps 0.4.60 behaviour. The schema now has 41 options and `config/example-Syncerate.toml` documents the new one.
+- Tests: new `tests/test_no_matching_snapshots.py` (13 tests, real child processes, fake `mail`, loopback MQTT broker, a cron-style CLI run from folders with spaces, and one test that drives the installed Syncoid with a read-only stand-in `zfs`). The runner, configuration, payload, `main()` and CLI tests fail on 0.4.60; three are labelled guard tests. `tests/test_config.py` expects 41 options. Sandbox: `test_diverged_target_is_reported_as_failure()` also checks exit 2 and the pair in the mail, and new `test_diverged_target_continues_with_option_and_still_fails()`.
+- Documentation: README (option table, a "Target exists but has no matching snapshots" section with how to fix it, runtime-failure table, exit code `2`, mail and MQTT sections, sources), `config/example-Syncerate.toml`, `commented_code_map.md`, `tests/sandbox/README.md` and this file.
+- Version: advanced source, build-script expectation and packaging-test expectation by exactly 0.0.1 to `0.4.61`, and rebuilt `dist/Syncerate` with the pinned build requirements.
+
 ## 0.4.60 — 2026-12-17
 
 Previous version: `0.4.59`.

@@ -36,6 +36,7 @@ from .models import (
     AppConfig,
     DatasetPair,
     MissingDatasetFailure,
+    NoMatchingSnapshotsFailure,
     ReplicationSummary,
     RunContext,
     SSHAgentSession,
@@ -102,6 +103,28 @@ _SYNCOID_MISSING_DATASET_WARNING_RE = re.compile(
     r"WARN(?:ING)?[ \t]*:?[ \t]+Skipping dataset \(dataset no longer exists\):"
     r"[ \t]+[^@#\r\n]+\.\.\.[ \t]*", re.IGNORECASE
 )
+
+
+# Syncoid's refusal to overwrite an existing target that shares no snapshot (or
+# bookmark) with its source. Syncoid sets exit status 2 and, in recursive mode,
+# still processes the remaining children. Exact wording, checked in upstream
+# sanoid source (jimsalterjrs/sanoid, syncoid):
+#   2.1.0/2.2.0: "CRITICAL ERROR: Target X exists but has no snapshots matching with Y!"
+#   2.3.0:       "CRITICAL ERROR: " then a tab-indented "Target X exists but ..." line.
+# Only the full "Target ... !" line is matched; dataset names may contain spaces.
+_SYNCOID_NO_MATCHING_SNAPSHOTS_TEXT = (
+    r"[ \t]*(?:CRITICAL[ \t]+ERROR:[ \t]*)?"
+    r"Target[ \t]+[^\r\n]+?[ \t]+exists but has no snapshots matching with[ \t]+[^\r\n]+?![ \t]*"
+)
+_SYNCOID_NO_MATCHING_SNAPSHOTS_RE = re.compile(_SYNCOID_NO_MATCHING_SNAPSHOTS_TEXT)
+# Syncoid uses exit status 2 for this refusal in every version checked above.
+_SYNCOID_NO_MATCHING_SNAPSHOTS_EXIT_CODE = 2
+
+
+def no_matching_snapshots_message(text: str) -> str:
+    """Return the "Target ... !" sentence without Syncoid's CRITICAL ERROR prefix."""
+
+    return re.sub(r"^\s*(?:CRITICAL[ \t]+ERROR:[ \t]*)?", "", text).strip()
 
 
 _PV_PROGRESS_RE = re.compile(
@@ -301,6 +324,8 @@ def build_attempt_result(
     missing_dataset_or_pool_detected: bool = False,
     missing_dataset_or_pool_messages: tuple[str, ...] = (),
     missing_dataset_cleanup_forced: bool = False,
+    no_matching_snapshots_detected: bool = False,
+    no_matching_snapshots_messages: tuple[str, ...] = (),
 ) -> SyncoidAttemptResult:
     """Finalize transfer accounting and build one Syncoid attempt result."""
 
@@ -314,6 +339,8 @@ def build_attempt_result(
         missing_dataset_or_pool_detected=missing_dataset_or_pool_detected,
         missing_dataset_or_pool_messages=missing_dataset_or_pool_messages,
         missing_dataset_cleanup_forced=missing_dataset_cleanup_forced,
+        no_matching_snapshots_detected=no_matching_snapshots_detected,
+        no_matching_snapshots_messages=no_matching_snapshots_messages,
         transferred_bytes=transferred_bytes,
         transfer_measurement_complete=measurement_complete,
     )
@@ -1134,6 +1161,8 @@ def ssh_command(
     missing_dataset_or_pool_messages: list[str] = []
     missing_dataset_finish_deadline: Optional[float] = None
     missing_dataset_cleanup_forced = False
+    no_matching_snapshots_detected = False
+    no_matching_snapshots_messages: list[str] = []
     modified_command = list(syncoid_command)
     transfer_counter = TransferByteCounter(
         measurement_possible="--quiet" not in modified_command,
@@ -1201,7 +1230,8 @@ def ssh_command(
     PATTERN_PASSWORD = 12
     PATTERN_ZFS_OUT_OF_SPACE = 13
     PATTERN_MISSING_DATASET_FINISH_TIMEOUT = 14
-    PATTERN_PROGRESS_REFRESH = 15
+    PATTERN_NO_MATCHING_SNAPSHOTS = 15
+    PATTERN_PROGRESS_REFRESH = 16
 
     # Match a warning prefix before any prompt/error on the same line, then
     # consume that entire line. Warnings cannot be mistaken for nested errors.
@@ -1230,6 +1260,7 @@ def ssh_command(
         r"(?im)(?:^|[\r\n])[^\r\n]*\bpassword:\s*$",
         r"(?im)(?:^|[\r\n])" + _ZFS_OUT_OF_SPACE_TEXT + r"(?=[\r\n])",
         pexpect.TIMEOUT,
+        r"(?im)(?:^|[\r\n])" + _SYNCOID_NO_MATCHING_SNAPSHOTS_TEXT + r"(?=[\r\n])",
         r"\r(?=[^\r\n])",
     ]
 
@@ -1376,6 +1407,11 @@ def ssh_command(
             for line in safe_text(child.before).splitlines():
                 if _ZFS_OUT_OF_SPACE_RE.fullmatch(line):
                     fail_out_of_space(child, logger, line)
+                if _SYNCOID_NO_MATCHING_SNAPSHOTS_RE.fullmatch(line):
+                    no_matching_snapshots_detected = True
+                    message = no_matching_snapshots_message(line)
+                    if message not in no_matching_snapshots_messages:
+                        no_matching_snapshots_messages.append(message)
                 if _ZFS_MISSING_DATASET_OR_POOL_RE.fullmatch(line):
                     missing_dataset_or_pool_detected = True
                     message = line.strip()
@@ -1391,6 +1427,8 @@ def ssh_command(
                 missing_dataset_or_pool_detected=missing_dataset_or_pool_detected,
                 missing_dataset_or_pool_messages=tuple(missing_dataset_or_pool_messages),
                 missing_dataset_cleanup_forced=missing_dataset_cleanup_forced,
+                no_matching_snapshots_detected=no_matching_snapshots_detected,
+                no_matching_snapshots_messages=tuple(no_matching_snapshots_messages),
             )
 
         elif index == PATTERN_STALE_RESUME_SOURCE:
@@ -1481,6 +1519,8 @@ def ssh_command(
                 missing_dataset_or_pool_detected=missing_dataset_or_pool_detected,
                 missing_dataset_or_pool_messages=tuple(missing_dataset_or_pool_messages),
                 missing_dataset_cleanup_forced=missing_dataset_cleanup_forced,
+                no_matching_snapshots_detected=no_matching_snapshots_detected,
+                no_matching_snapshots_messages=tuple(no_matching_snapshots_messages),
             )
 
         elif index == PATTERN_ZFS_MISSING_DATASET_OR_POOL:
@@ -1531,6 +1571,24 @@ def ssh_command(
                 wait_for_noecho=False,
             )
 
+        elif index == PATTERN_NO_MATCHING_SNAPSHOTS:
+            # Syncoid refused this target and exits on its own (status 2); in
+            # recursive mode it first continues with the remaining children.
+            # Record it and wait for the real exit status. run_replications()
+            # applies ContinueOnNoMatchingSnapshots.
+            no_matching_snapshots_detected = True
+            message = no_matching_snapshots_message(safe_text(child.after))
+            if message and message not in no_matching_snapshots_messages:
+                no_matching_snapshots_messages.append(message)
+            logger.error("")
+            logger.error(
+                "Syncoid refused to replicate: the existing target has no snapshot in common with the source."
+            )
+            logger.error("Syncoid: %s", message)
+            logger.error("Waiting for Syncoid to finish before applying ContinueOnNoMatchingSnapshots.")
+            logger.error("")
+            continue
+
         elif index == PATTERN_MISSING_DATASET_FINISH_TIMEOUT:
             # This timeout is only enabled after a definitive non-warning ZFS
             # missing-data diagnostic.  The pair is already failed; force
@@ -1565,6 +1623,8 @@ def ssh_command(
                 missing_dataset_or_pool_detected=missing_dataset_or_pool_detected,
                 missing_dataset_or_pool_messages=tuple(missing_dataset_or_pool_messages),
                 missing_dataset_cleanup_forced=missing_dataset_cleanup_forced,
+                no_matching_snapshots_detected=no_matching_snapshots_detected,
+                no_matching_snapshots_messages=tuple(no_matching_snapshots_messages),
             )
 
     close_child_logfile(child, logger)
@@ -1577,6 +1637,8 @@ def ssh_command(
         missing_dataset_or_pool_detected=missing_dataset_or_pool_detected,
         missing_dataset_or_pool_messages=tuple(missing_dataset_or_pool_messages),
         missing_dataset_cleanup_forced=missing_dataset_cleanup_forced,
+        no_matching_snapshots_detected=no_matching_snapshots_detected,
+        no_matching_snapshots_messages=tuple(no_matching_snapshots_messages),
     )
 
 def broken_pipe_policy_text(app_config: AppConfig) -> str:
@@ -1831,6 +1893,16 @@ def run_replications(
                     messages=result.missing_dataset_or_pool_messages,
                 )
                 summary.missing_dataset_failures.append(failure)
+                if result.no_matching_snapshots_detected:
+                    # Same attempt (e.g. recursive children): report both
+                    # reasons, but the missing-dataset policy decides, as it
+                    # did before ContinueOnNoMatchingSnapshots existed.
+                    summary.no_matching_snapshot_failures.append(
+                        NoMatchingSnapshotsFailure(
+                            dataset_pair=dataset_pair,
+                            messages=result.no_matching_snapshots_messages,
+                        )
+                    )
                 if progress_callback is not None:
                     progress_callback("failed", dataset_pair, summary)
 
@@ -1856,6 +1928,51 @@ def run_replications(
                 )
                 logger.error("")
                 return summary
+
+            no_matching_snapshots_refusal = (
+                result.no_matching_snapshots_detected
+                and child.exitstatus == _SYNCOID_NO_MATCHING_SNAPSHOTS_EXIT_CODE
+            )
+
+            if no_matching_snapshots_refusal:
+                summary.no_matching_snapshot_failures.append(
+                    NoMatchingSnapshotsFailure(
+                        dataset_pair=dataset_pair,
+                        messages=result.no_matching_snapshots_messages,
+                    )
+                )
+                logger.error("")
+                logger.error("----------")
+                logger.error("")
+                for message in result.no_matching_snapshots_messages:
+                    logger.error("Syncoid: %s", message)
+                logger.error(
+                    "Syncoid will not overwrite a target that shares no snapshot with its source. "
+                    "Nothing was destroyed; fix the target by hand (see README: "
+                    "\"Target exists but has no matching snapshots\")."
+                )
+
+                if app_config.continue_on_no_matching_snapshots:
+                    if progress_callback is not None:
+                        progress_callback("failed", dataset_pair, summary)
+                    logger.error(
+                        "Recording this pair as failed and continuing because "
+                        "ContinueOnNoMatchingSnapshots is enabled: %s -> %s",
+                        dataset_pair.source,
+                        dataset_pair.destination,
+                    )
+                    logger.error("The run will end as failed with exit code 2.")
+                    logger.error("")
+                    break
+
+                logger.error(
+                    "Stopping the run because ContinueOnNoMatchingSnapshots is disabled: %s -> %s",
+                    dataset_pair.source,
+                    dataset_pair.destination,
+                )
+                logger.error("")
+                # Fall through to the unchanged Syncoid-failure handling below
+                # (exit 2, "Syncoid error occurred" mail).
 
             if child.exitstatus is None and child.signalstatus is not None:
                 exit_code = 128 + int(child.signalstatus)

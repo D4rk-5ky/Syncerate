@@ -18,6 +18,7 @@ from .logging_setup import (
     get_logger,
     format_broken_pipe_failures,
     format_missing_dataset_failures,
+    format_no_matching_snapshot_failures,
     log_startup_configuration,
     log_final_run_summary,
 )
@@ -74,6 +75,22 @@ def log_syncerate_error(
     elif error.kind == "dataset_missing":
         logger.error("One or more Syncoid dataset pairs failed because a ZFS dataset or pool was missing")
         logger.error("Syncerate marked the run failed after recording the missing dataset/pool error")
+        if error.child_before:
+            logger.error("")
+            logger.error("Failed dataset pairs:")
+            logger.error(error.child_before)
+        logger.error("")
+        logger.error("This is the script exit code: %s", error.exit_code)
+
+    elif error.kind == "no_matching_snapshots":
+        logger.error(
+            "One or more Syncoid dataset pairs failed because the target has no snapshot in common with the source"
+        )
+        logger.error(
+            "ContinueOnNoMatchingSnapshots let the remaining dataset list finish; the run is still marked failed"
+        )
+        if error.message:
+            logger.error(error.message)
         if error.child_before:
             logger.error("")
             logger.error("Failed dataset pairs:")
@@ -382,10 +399,44 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     f" {len(replication_summary.broken_pipe_failed_datasets)} other "
                     "dataset pair(s) were skipped after exhausting their Broken Pipe retries."
                 )
+            if replication_summary.has_no_matching_snapshot_failure:
+                failure_details += (
+                    "\n\nTarget has no snapshot in common with the source:\n"
+                    + format_no_matching_snapshot_failures(replication_summary)
+                )
+                message += (
+                    f" {len(replication_summary.no_matching_snapshot_failures)} "
+                    "dataset pair(s) failed because the target has no snapshot in "
+                    "common with the source."
+                )
             raise SyncerateError(
                 message,
                 EXIT_DATASET_MISSING,
                 kind="dataset_missing",
+                child_before=failure_details,
+            )
+        if replication_summary.has_no_matching_snapshot_failure:
+            # ContinueOnNoMatchingSnapshots finished the list, but the refused
+            # pairs were not replicated: report failure and skip SystemAction.
+            failure_details = format_no_matching_snapshot_failures(replication_summary)
+            message = (
+                f"{len(replication_summary.no_matching_snapshot_failures)} dataset pair(s) "
+                "failed because the target has no snapshot in common with the source; "
+                "the remaining dataset list was completed."
+            )
+            if replication_summary.has_broken_pipe_warning:
+                failure_details += (
+                    "\n\nSkipped after exhausting Broken Pipe retries:\n"
+                    + format_broken_pipe_failures(replication_summary)
+                )
+                message += (
+                    f" {len(replication_summary.broken_pipe_failed_datasets)} other "
+                    "dataset pair(s) were skipped after exhausting their Broken Pipe retries."
+                )
+            raise SyncerateError(
+                message,
+                EXIT_SCRIPT_ERROR,
+                kind="no_matching_snapshots",
                 child_before=failure_details,
             )
         if replication_summary.has_broken_pipe_warning:
@@ -454,6 +505,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             completed_failure_summary is not None
             and completed_failure_summary.failed_datasets
             and error.kind != "dataset_missing"
+            and not (
+                # Every refused pair exited normally; only a Broken Pipe skip in
+                # the same run can have cut a pv stream short.
+                error.kind == "no_matching_snapshots"
+                and not completed_failure_summary.has_broken_pipe_warning
+            )
         ):
             # A fatal child error can interrupt the pv stream before it returns
             # its final counter. Do not label a partial byte count as complete.

@@ -1,6 +1,6 @@
 # Syncerate commented code map
 
-This document maps the modular Syncerate implementation in version `0.4.60`. It explains what every module, class, function, command stage, and safety branch does and why it exists.
+This document maps the modular Syncerate implementation in version `0.4.61`. It explains what every module, class, function, command stage, and safety branch does and why it exists.
 
 ## Application layout
 
@@ -36,6 +36,7 @@ tests/
 ├── test_live_app_integration.py
 ├── test_live_status.py
 ├── test_mqtt_compatibility.py
+├── test_no_matching_snapshots.py
 ├── test_notifications.py
 ├── test_packaging.py
 ├── test_privacy_hygiene.py
@@ -104,7 +105,7 @@ Keeping `sys.exit()` at this boundary means internal modules return values or ra
 ### `VERSION` and `__version__`
 
 ```python
-VERSION = "0.4.60"
+VERSION = "0.4.61"
 __version__ = VERSION
 ```
 
@@ -372,6 +373,7 @@ Important fields:
 - `system_option`: `[runtime].SystemAction`, a trusted success-only command or `"No"`;
 - `dry_run`: `[runtime].DryRun`, default `false`; CLI `--dry-run` may only force it on;
 - `continue_on_missing_dataset`: `[runtime].ContinueOnMissingDataset`, default `false`; false stops after recording the first recognized missing dataset/pool, true continues later pairs, and either mode keeps the run failed;
+- `continue_on_no_matching_snapshots`: `[runtime].ContinueOnNoMatchingSnapshots` (0.4.61), default `false`. Applies when Syncoid refuses a pair with `Target ... exists but has no snapshots matching with ...!`: false keeps the historical stop (exit `2`), true records the pair and continues later pairs; either mode keeps the run failed;
 - `use_mqtt` / `send_mqtt_on_success` / `mqtt_json_status`: typed `[mqtt]` feature switches;
 - `broker_address`, `broker_port`, `mqtt_username`, `mqtt_password`, `mqtt_topic`, `mqtt_message`, `mqtt_json_topic`: validated `[mqtt]` transport/payload settings, stored directly instead of lazily rereading the raw config;
 - `use_home_assistant` / `home_assistant_available`: typed `[home_assistant]` settings;
@@ -408,7 +410,7 @@ The source/destination counts plus **all** validated matching and mismatching co
 
 ### `SyncoidAttemptResult`
 
-Mutable result from one monitored Syncoid child attempt. It carries the child/argv, repeated-pattern and warning state, Broken Pipe state, recognized missing-dataset/pool evidence, whether bounded missing-data cleanup had to force-stop the child, measured `pv` bytes, and transfer-measurement completeness. Returning this structure lets higher layers distinguish safe continuation cases from ordinary fatal exits without reparsing raw output.
+Mutable result from one monitored Syncoid child attempt. It carries the child/argv, repeated-pattern and warning state, Broken Pipe state, recognized missing-dataset/pool evidence, Syncoid's "no matching snapshots" refusal (`no_matching_snapshots_detected` plus the `Target ... !` sentences in `no_matching_snapshots_messages`, 0.4.61), whether bounded missing-data cleanup had to force-stop the child, measured `pv` bytes, and transfer-measurement completeness. Returning this structure lets higher layers distinguish safe continuation cases from ordinary fatal exits without reparsing raw output.
 
 ### `SSHAgentSession`
 
@@ -418,9 +420,13 @@ One isolated private `ssh-agent` process plus its temporary directory/socket/env
 
 One failed `DatasetPair` plus the recognized ZFS/Syncoid messages proving a dataset or pool was missing. These records feed exit-code-8 logs, MQTT JSON, and email reports.
 
+### `NoMatchingSnapshotsFailure`
+
+One `DatasetPair` that Syncoid refused because the existing target shares no snapshot or bookmark with its source, plus Syncoid's `Target ... exists but has no snapshots matching with ...!` sentence(s) without the `CRITICAL ERROR:` prefix. Added in 0.4.61. These records feed the logs, the failure mail and the MQTT JSON `failed_datasets` reasons.
+
 ### `ReplicationSummary`
 
-Aggregate state for the configured dataset list: exhausted Broken Pipe pairs, missing-dataset/pool failures, transferred bytes and measurement completeness, plus dataset counters. `total_datasets` is optional until validation completes; `attempted_datasets` increments once per pair, not per retry; `completed_datasets` increments only after Syncoid exits zero. The object is created in `main()` before replication and passed into `run_replications()`, so an exception does not erase earlier successful/failed pair statistics.
+Aggregate state for the configured dataset list: exhausted Broken Pipe pairs, missing-dataset/pool failures, "no matching snapshots" refusals (`no_matching_snapshot_failures`), transferred bytes and measurement completeness, plus dataset counters. `total_datasets` is optional until validation completes; `attempted_datasets` increments once per pair, not per retry; `completed_datasets` increments only after Syncoid exits zero. The object is created in `main()` before replication and passed into `run_replications()`, so an exception does not erase earlier successful/failed pair statistics.
 
 Properties:
 
@@ -429,6 +435,7 @@ Properties:
 - `broken_pipe_failed_datasets` (field): pairs skipped after exhausting their Broken Pipe retries while `ContinueOnBrokenPipe` is enabled, in run order. Before 0.4.59 nothing filled this list.
 - `has_broken_pipe_warning`: true when at least one pair exhausted its configured ordinary Broken Pipe retries and was skipped. Despite the historical name, `main()` treats it as a failure (exit `2`, or `8` together with missing data).
 - `has_missing_dataset_failure`: true when at least one missing dataset/pool failure was recorded. This drives the final exit-code-8 failure path whether continuation was disabled or enabled.
+- `no_matching_snapshot_failures` (field) and `has_no_matching_snapshot_failure` (0.4.61): pairs Syncoid refused for lack of a common snapshot, in run order. Filled in both policy modes (and together with a missing-dataset failure from the same attempt) so every failure report can name the pair. When the list finished with continuation enabled, `main()` turns a non-empty list into the final exit-`2` failure.
 
 ## `syncerate/cli.py`
 
@@ -506,9 +513,9 @@ Category ownership is intentional:
 - `[mqtt]`: MQTT enable/success/JSON switches plus broker credentials/topics/payload;
 - `[home_assistant]`: HA enable and availability topic;
 - `[logging]`: `DateTime`, `LogDestination`;
-- `[runtime]`: `DryRun`, `SystemAction`, `ContinueOnMissingDataset`, `ContinueWithoutResume`, `RetryBrokenPipe`, `BrokenPipeRetryCount`, `BrokenPipeRetryWaitSeconds`.
+- `[runtime]`: `DryRun`, `SystemAction`, `ContinueOnMissingDataset`, `ContinueOnNoMatchingSnapshots`, `ContinueWithoutResume`, `RetryBrokenPipe`, `BrokenPipeRetryCount`, `BrokenPipeRetryWaitSeconds`, `ContinueOnBrokenPipe`, `BrokenPipeMaxDatasets`.
 
-`ContinueOnMissingDataset` defaults to `false`; if omitted or false, the first recognized missing dataset/pool is recorded and stops the remaining pair list. When true, later configured pairs are attempted, but the final result still fails with exit code `8` and failure reporting. `SendMailOnSuccess`, `SendMQTTOnSuccess`, and `ContinueWithoutResume` default to `true` to preserve established behavior when omitted.
+`ContinueOnMissingDataset` defaults to `false`; if omitted or false, the first recognized missing dataset/pool is recorded and stops the remaining pair list. When true, later configured pairs are attempted, but the final result still fails with exit code `8` and failure reporting. `ContinueOnNoMatchingSnapshots` (0.4.61) is an optional native Boolean that defaults to `false`, so a configuration without it behaves exactly as 0.4.60. `SendMailOnSuccess`, `SendMQTTOnSuccess`, and `ContinueWithoutResume` default to `true` to preserve established behavior when omitted.
 
 Enabled MQTT channels trigger broker/port/topic validation before replication. `mqtt_json_topic` must not collide with retained legacy/HA topics. Secrets and payload/topic fields are copied into typed `AppConfig` fields so notification code no longer reparses raw configuration.
 
@@ -579,6 +586,10 @@ Formats the non-negative measured byte total using 1024-based thresholds and aut
 ### `format_missing_dataset_failures(replication_summary)`
 
 Formats every recorded missing-data failure as `source -> destination` followed by the matched ZFS/Syncoid lines. It is shared by the top-level error diagnostics and failure email so the same pair/reason formatting is not duplicated.
+
+### `format_no_matching_snapshot_failures(replication_summary)`
+
+Formats every `NoMatchingSnapshotsFailure` as `- source -> destination` followed by Syncoid's indented `Target ... !` sentence (or a generic sentence when none was captured). Shared by `main()`'s final error, the terminal/`.log`/`.err` diagnostics, and every failure email variant that lists refused pairs (0.4.61).
 
 ### `format_broken_pipe_failures(replication_summary)`
 
@@ -665,6 +676,10 @@ It compares **all** indices via `compare_dataset_names` and returns `list[Datase
 
 This module contains all optional email, MQTT, and Home Assistant behavior.
 
+### `NO_MATCHING_SNAPSHOTS_FIX_TEXT` and `no_matching_snapshots_mail_text(replication_summary, heading=...)`
+
+`NO_MATCHING_SNAPSHOTS_FIX_TEXT` is the plain explanation added to failure mail for a "no matching snapshots" refusal: nothing was destroyed, check the target, replace it by hand if allowed, what Syncoid's `--force-delete` would destroy, and that more snapshot retention prevents it. `no_matching_snapshots_mail_text()` returns `""` when the summary has no refused pairs, otherwise a heading, the pairs from `format_no_matching_snapshot_failures()` and that explanation. It is used by the dedicated refusal mail, the missing-dataset (exit `8`) mail, the Syncoid-error mail (the unchanged stop when continuation is disabled) and the generic error mail, so an earlier refused pair is never left out of a later failure mail (0.4.61).
+
 ### `BROKEN_PIPE_SUCCESS_SUBJECT`
 
 Retains the compatibility email subject for callers supplying a Broken Pipe warning summary: `Syncerate Succsful - WARNING BROKEN PIPE`. Keeping it in one constant prevents the logged/body wording and mail subject from drifting apart.
@@ -699,7 +714,7 @@ The email body is passed on standard input. The function returns the command exi
 
 Logs whether the local mail program accepted the message. It keeps the existing public function name for compatibility.
 
-### `MailTo(app_config, run_context, logger, ..., ReplicationSummaryData=None, DryRun=False, DryRunReportText="", DryRunDatasetCount=None, ErrorMessage="", ValidationReport=None)`
+### `MailTo(app_config, run_context, logger, ..., ReplicationSummaryData=None, DryRun=False, DryRunReportText="", DryRunDatasetCount=None, ErrorMessage="", ValidationReport=None, FailureKind="")`
 
 Builds the current success and failure message variants:
 
@@ -707,7 +722,8 @@ Builds the current success and failure message variants:
 - successful dry run;
 - a Broken Pipe warning summary supplied by a compatibility caller (current execution never reports skipped pairs as success);
 - Broken Pipe continuation failure (exit `2` with a summary whose `broken_pipe_failed_datasets` is non-empty): subject `Error running Syncerate.py - Broken Pipe retries exhausted`, a sentence saying whether the list was completed or `BrokenPipeMaxDatasets` stopped it, that `SystemAction` was not run, and every skipped pair; logs are attached or inlined as for other failures;
-- missing ZFS dataset/pool failure (fail-fast or continue-list), which also lists pairs skipped after Broken Pipe when both happened;
+- "no matching snapshots" continuation failure (`FailureKind="no_matching_snapshots"` from `send_error_mail()`, 0.4.61): subject `Error running Syncerate.py - Target has no matching snapshots`, a sentence that `ContinueOnNoMatchingSnapshots` let the list finish but the run failed with exit `2` and `SystemAction` did not run, every refused pair with Syncoid's sentence and the fix explanation, and any pairs skipped after Broken Pipe. Routed by error kind rather than exit code, because exit `2` is shared with unrelated failures;
+- missing ZFS dataset/pool failure (fail-fast or continue-list), which also lists pairs skipped after Broken Pipe and refused "no matching snapshots" pairs when they happened;
 - script error;
 - Syncoid error;
 - MQTT error.
@@ -738,7 +754,7 @@ Builds the structured Home Assistant status JSON. The payload contains:
 
 On a preflight pair validation failure (`1`), `validation_report` adds all indexed `matching_datasets` and `mismatching_datasets`, the source/destination list counts, and includes the mismatches in the backward-compatible `failed_datasets` array. These values are full paths plus explicit reason; no dataset transfer was attempted. These fields are absent for normal jobs to preserve the existing successful-publish schema.
 
-The configured `SyncoidCommand` is deliberately excluded from MQTT JSON so connection endpoints, key paths, and command options are not exposed to MQTT subscribers. For compatibility callers supplying a Broken Pipe warning summary, the payload retains the success status, warning flag, and skipped dataset list. Current execution publishes a failure with code `2` on retry exhaustion. With `ContinueOnBrokenPipe`, each skipped pair is listed in `skipped_datasets` and also in `failed_datasets` with the reason `Broken Pipe retries exhausted; dataset skipped.`, so Home Assistant automations that only read `failed_datasets` still see it. `warning` is computed as `success and has_broken_pipe_warning`, so a failure event never claims to be a successful run with warnings. Missing dataset/pool runs publish `status: failure`, exit code `8`, and structured source/destination/reason objects in `failed_datasets`. `json.dumps()` is used instead of hand-built JSON so quotes, newlines, and non-ASCII text are escaped correctly.
+The configured `SyncoidCommand` is deliberately excluded from MQTT JSON so connection endpoints, key paths, and command options are not exposed to MQTT subscribers. For compatibility callers supplying a Broken Pipe warning summary, the payload retains the success status, warning flag, and skipped dataset list. Current execution publishes a failure with code `2` on retry exhaustion. With `ContinueOnBrokenPipe`, each skipped pair is listed in `skipped_datasets` and also in `failed_datasets` with the reason `Broken Pipe retries exhausted; dataset skipped.`, so Home Assistant automations that only read `failed_datasets` still see it. `warning` is computed as `success and has_broken_pipe_warning`, so a failure event never claims to be a successful run with warnings. Missing dataset/pool runs publish `status: failure`, exit code `8`, and structured source/destination/reason objects in `failed_datasets`. Pairs Syncoid refused for lack of a common snapshot (0.4.61) are appended to `failed_datasets` after the missing-data entries, with Syncoid's `Target ... !` sentence as `reason`. `json.dumps()` is used instead of hand-built JSON so quotes, newlines, and non-ASCII text are escaped correctly.
 
 ### `send_mqtt_messages(app_config, logger, *, success=True, exit_code=0, error_message="", stderr_text="", replication_summary=None, dry_run=False, dry_run_dataset_pairs=None, validation_report=None)`
 
@@ -763,7 +779,7 @@ Best-effort fatal-failure publisher used by the top-level exception boundary whe
 
 ### `send_error_mail(error, app_config, run_context, logger, runtime_seconds=None, replication_summary=None, *, dry_run=False, dry_run_dataset_count=None)`
 
-Chooses the correct `MailTo()` variant from the error kind and forwards the captured runtime. It checks only whether `Mail` itself is enabled; `SendMailOnSuccess` is intentionally ignored so disabling successful-run mail never suppresses configured error mail. Dry-run state/planned count is forwarded so planning failures are explicitly labelled rather than looking like real replication failures. It forwards the retained `ReplicationSummary` for every error category, including Syncoid and MQTT failures, to keep partial run totals in failed mail. Failure reason is placed after the final summary, then `.err`/`.out` are embedded in the message body when logging is available and attached together with `.log`. It also forwards any structured `error.dataset_validation_report` to `MailTo(ValidationReport=...)`; preflight mismatch mail uniquely begins with the complete mismatches-first report, followed by the established final summary, failure reason, inline logs and attached log files. It forwards `error.message` to `MailTo(ErrorMessage=...)` so the exact reason is shown even without file logging. Notification failure is caught and logged so it cannot replace the original application exit code.
+Chooses the correct `MailTo()` variant from the error kind and forwards the captured runtime. Kind `no_matching_snapshots` (0.4.61) calls `MailTo(Exit_Code=..., FailureKind="no_matching_snapshots")`. It checks only whether `Mail` itself is enabled; `SendMailOnSuccess` is intentionally ignored so disabling successful-run mail never suppresses configured error mail. Dry-run state/planned count is forwarded so planning failures are explicitly labelled rather than looking like real replication failures. It forwards the retained `ReplicationSummary` for every error category, including Syncoid and MQTT failures, to keep partial run totals in failed mail. Failure reason is placed after the final summary, then `.err`/`.out` are embedded in the message body when logging is available and attached together with `.log`. It also forwards any structured `error.dataset_validation_report` to `MailTo(ValidationReport=...)`; preflight mismatch mail uniquely begins with the complete mismatches-first report, followed by the established final summary, failure reason, inline logs and attached log files. It forwards `error.message` to `MailTo(ErrorMessage=...)` so the exact reason is shown even without file logging. Notification failure is caught and logged so it cannot replace the original application exit code.
 
 ## `tests/test_dataset_validation_reporting.py`
 
@@ -1023,6 +1039,7 @@ Non-warning behavior remains:
 - Complete non-warning ZFS receive/create/write ENOSPC errors matching `_ZFS_OUT_OF_SPACE_TEXT` are immediately fatal through `fail_out_of_space()`; the line must match in full (or complete at EOF). Resume recovery, ordinary Broken Pipe retry, and missing-dataset continuation never override the failure. Warnings/debug echoes do not match.
 - Complete non-warning missing dataset/pool and destination-parent/receive errors matching `_ZFS_MISSING_DATASET_OR_POOL_TEXT` record deferred failure evidence. The optional line prefix accepts `CRITICAL ERROR:` (with an optional `getzfsvalue ...:` context) and the plain `ERROR:` that Syncoid 2.2.0 prints for a missing source dataset; the remainder must still be a definitive missing-dataset/pool diagnostic, so unrelated `ERROR:` lines and missing snapshots never match. Before 0.4.57 the plain prefix was not accepted, so on Syncoid 2.2.0 a missing source ended as an unknown Syncoid crash (exit 2) and `ContinueOnMissingDataset` was ignored. The monitor immediately copies bounded preceding raw child context plus the exact matched line into ERROR logging, starts one fixed 5-second cleanup deadline, and does not extend that deadline if more missing-data lines arrive. EOF copies any trailing failure output (for example a receive failure) into `.err`. Generic no-datasets messages and missing snapshots/bookmarks do not qualify.
 - During that fixed cleanup window, ordinary authentication/connection/fatal pattern handling remains active. A secondary Broken Pipe remains part of the already-recognized missing-data failure. If Syncoid reaches EOF, its real exit status is preserved. If it does not exit before the deadline, Pexpect's timeout path force-terminates only that already-failed attempt and returns explicit `missing_dataset_cleanup_forced` state so the outer list cannot hang forever.
+- Syncoid's "no matching snapshots" refusal (`PATTERN_NO_MATCHING_SNAPSHOTS`, 0.4.61): a complete line matching `_SYNCOID_NO_MATCHING_SNAPSHOTS_TEXT` (Syncoid 2.2.0's single `CRITICAL ERROR: Target ...!` line, or 2.3.0's tab-indented `Target ...!` line after a separate `CRITICAL ERROR:` line) is recorded with `no_matching_snapshots_message()` and logged at ERROR level. The child is not interrupted: Syncoid exits on its own with status `2`, after first finishing any remaining recursive children. A final line without a line ending is also recognized at EOF. The pattern is listed just before the progress-refresh pattern, which must stay last.
 - EOF returns the actual child and attempt summary; `run_replications()` checks its exit status or signal.
 
 Only automatically answered interactive host-key/password/passphrase patterns are limited to five matches. Warnings and normal transfer progress have no repetition limit. Error-looking text within an ordinary warning is ignored, but a following separate non-warning error is handled normally.
@@ -1047,6 +1064,8 @@ For each pair it:
 11. records the pair as `MissingDatasetFailure`; if `app_config.continue_on_missing_dataset` is false (the default), returns the summary immediately so the application reports exit `8`, while true skips only that failed pair and continues to the next configured pair;
 12. converts other signal termination to `128 + signal`;
 13. preserves any other real Syncoid exit code immediately, including an exit outside `0`/`1`/`2` after earlier missing-data text, so a later unrelated failure is not masked;
+11a. when the same attempt also carried a "no matching snapshots" refusal, records it as `NoMatchingSnapshotsFailure` too, so the pair is reported under both reasons, while `ContinueOnMissingDataset` alone decides whether to continue (the 0.4.60 behaviour);
+11b. otherwise, when the attempt carried the refusal **and** Syncoid exited `2` (`_SYNCOID_NO_MATCHING_SNAPSHOTS_EXIT_CODE`), records a `NoMatchingSnapshotsFailure` and logs Syncoid's sentence and that nothing was destroyed. With `ContinueOnNoMatchingSnapshots = true` it reports the pair as `failed` to the live-progress callback and moves to the next pair. With `false` (default) it logs that the run stops and falls through to the unchanged non-zero-exit handling below (`die()`, exit `2`, kind `syncoid`). The sentence with any other exit status is not classified;
 14. treats the missing-destroy-snapshot message as nonfatal only if Syncoid ultimately exits `0`; any other exit remains authoritative;
 15. adds each attempt's actual measured bytes to the run-level `ReplicationSummary` and ANDs its completeness flag into the run-level measurement status.
 
@@ -1062,6 +1081,7 @@ Writes the appropriate final diagnostics for:
 
 - known matched child errors;
 - deferred missing ZFS dataset/pool failures, including every recorded pair/reason and the final script exit code;
+- `no_matching_snapshots` failures (0.4.61): pairs Syncoid refused because the target has no snapshot in common with the source, the reason, every refused pair with Syncoid's sentence and the exit code;
 - `broken_pipe` failures (0.4.59): pairs skipped after exhausting Broken Pipe retries, the reason, every skipped pair and the exit code;
 - unknown Syncoid nonzero exits;
 - MQTT failures;
@@ -1102,7 +1122,9 @@ Execution order:
 12. pass a caller-retained `ReplicationSummary` into replication so all per-pair outcomes survive even when a child raises before return;
 13. leave the agent context so identities/socket/process are cleaned before notifications;
 14. if `ReplicationSummary.has_missing_dataset_failure` is true, build one code-`8` `dataset_missing` error containing all recorded pairs/reasons instead of entering the success stage; depending on `ContinueOnMissingDataset`, the summary may represent the first failed pair only or failures accumulated while later pairs continued. Pairs also skipped after Broken Pipe are appended to its message and details, so they are never hidden;
-14a. otherwise, if pairs were skipped after Broken Pipe (`ContinueOnBrokenPipe`), raise a code-`2` `broken_pipe` error that lists them. The run is a failure, so success notifications and `SystemAction` do not run, and failure mail/MQTT/live status report it;
+Refused "no matching snapshots" pairs are appended to that error's message and details as well (0.4.61);
+14a. otherwise, if Syncoid refused pairs for lack of a common snapshot (`ContinueOnNoMatchingSnapshots = true` let the list finish), raise a code-`2` `no_matching_snapshots` error that lists them (and any Broken Pipe skips). Success notifications and `SystemAction` do not run; failure mail/MQTT/live status report it. Its final summary keeps the measured transfer total unless a Broken Pipe skip in the same run may have cut a stream short (0.4.61);
+14b. otherwise, if pairs were skipped after Broken Pipe (`ContinueOnBrokenPipe`), raise a code-`2` `broken_pipe` error that lists them. The run is a failure, so success notifications and `SystemAction` do not run, and failure mail/MQTT/live status report it;
 15. otherwise capture the monotonic elapsed runtime and pass it into real successful completion handling, with a nested `publish_live_success()` hook as `before_system_action`; it calls `live_monitor.finish("success", ...)` and `live_monitor.stop()` when live MQTT is enabled. A `SystemAction` such as `shutdown -P now` can end the process; previously the live result was only published after the action returned, so it was never sent and Home Assistant saw the running heartbeat disappear (triggering the "heartbeat lost" alert) instead of a success. `finish()`/`stop()` are idempotent, so the existing post-run calls remain safe;
 16. return `0` only when no fatal/completed-list failure exists.
 
@@ -1276,6 +1298,16 @@ Regression tests for `ContinueOnBrokenPipe` and `BrokenPipeMaxDatasets`. All run
 - `MainContinuationTests.run_main()` reuses `AppAndLoggingTests.write_config` and runs `main()` with the fake mail on `PATH`. `test_main_continues_then_fails_with_exit_2_without_system_action()` checks that the later pair ran, exit 2, no `SystemAction`, and the mail subject and body. `test_main_missing_dataset_and_broken_pipe_skip_are_both_reported()` checks exit 8 with both lists in the mail.
 - `ScheduledRunTests.test_cli_child_continues_and_log_matches_terminal()` starts `Syncerate.py` as a child the way a scheduler or listener would. It uses a short `PATH`, no TTY, closed stdin and the C locale, with project, config and log folders whose names contain spaces. It checks that the terminal output and `.log` contain the same lines and that neither has a traceback; its nested `strip()` removes timestamps.
 
+### `tests/test_no_matching_snapshots.py` (0.4.61)
+
+Regression tests for `ContinueOnNoMatchingSnapshots`. All runs use real child processes. `FAKE_SYNCOID` prints, after invalid UTF-8 bytes, Syncoid's exact 2.3.0 refusal for `diverged`, the 2.2.0 wording for `old`, a refused recursive child followed by another child for `recursive`, an unterminated final refusal line for `nonewline`, a missing dataset plus refusal for `both`, a missing dataset for `missing`, the sentence with exit `0` for `exitzero` and an unrelated failure for `crash`; it records each attempt in `calls.txt`. `FAKE_MAIL` records mail argv and body. `calls(directory)` reads the attempt log; `refusal(source, destination)` builds the expected sentence.
+
+- `RunnerTests.run_pairs()` runs `run_replications()` with progress-stage capture. `test_continue_records_refused_pair_and_runs_later_pairs()` (both wordings, a name with spaces) and `test_recursive_child_refusal_and_unterminated_line_are_detected()` fail on 0.4.60. `test_disabled_keeps_stopping_like_before_but_names_the_pair()` checks the unchanged stop (guard) plus the new record. `test_guard_unrelated_failures_and_exit_zero_are_not_classified()` and `test_missing_dataset_policy_decides_when_both_happen_in_one_attempt()` are guard tests.
+- `RealSyncoidTests.test_installed_syncoid_refusal_is_recognised()`: runs the installed Syncoid (skipped when absent) with `--no-privilege-elevation --no-sync-snap` and a read-only stand-in `zfs` (`STUB_ZFS`) that is proven to be the only `zfs` on its `PATH`, so Syncoid's own code prints its real refusal without touching real ZFS.
+- `ConfigAndPayloadTests.load()` writes a minimal TOML. `test_default_is_off_and_value_must_be_boolean()`, `test_example_config_documents_the_option_off()` and `test_failure_payload_lists_refused_pair_with_syncoid_reason()`.
+- `MainTests.setUp()` starts the loopback `PacketBroker`; `run_main()` runs `main()` with the fake mail first on `PATH`, legacy and JSON MQTT pointed at that broker, and a marker-file `SystemAction`. `test_main_continues_then_reports_failure_by_mail_and_mqtt()`, `test_main_disabled_keeps_old_subject_and_exit_but_explains()` and `test_main_missing_dataset_and_refusal_are_both_reported()` fail on 0.4.60.
+- `ScheduledRunTests.test_cli_child_continues_and_log_matches_terminal()` starts `Syncerate.py` the way cron does (short `PATH`, no TTY, closed stdin, C locale, folders with spaces) and compares terminal output with the `.log`; its nested `strip()` removes timestamps.
+
 ### `tests/test_suite_hygiene.py` — `SuiteHygieneTests` (0.4.60)
 
 `MAIN_CALLING_MODULES` lists every normal test module that runs `app.main()` or the Syncerate CLI. `test_main_calling_tests_leave_working_directory_untouched()` runs those modules in a child Python process whose working directory is a new, empty temporary folder, with the project on `PYTHONPATH`. It requires them to pass and the folder to stay empty. It failed on 0.4.59 with `['test.toml.lock'] != []`. The module does not list itself, so the child never starts this test again.
@@ -1336,7 +1368,7 @@ Optional `--install`, then `setup`, runs `tests.sandbox.test_sandbox_e2e` (sourc
 
 `SandboxTestCase` creates one `Case` per test; `tearDown()` fails the test if any run printed a Python traceback or logging error, then cleans up; `assertExit()` shows the output tail on a wrong exit code; `assertNoSecret()` proves a credential appears nowhere in output or logs.
 
-- `ReplicationTests`: `test_config_lists_and_logs_in_a_folder_with_spaces()` (TOML, lists, logs, lock file and mail attachments in a space-containing folder; dry run and real run), `test_full_then_incremental_with_spaces_and_destination_args()` (byte-identical copies, mail attachments, measured transfer totals for full and incremental sends), `test_one_source_to_two_destinations()` (warning without identifiers; three healthy runs with distinct identifiers), `test_recursive_replication_of_child_datasets()`, `test_sanoid_snapshots_replicated_without_sync_snapshot()`, `test_quiet_syncoid_reports_transfer_as_unavailable()`, `test_dry_run_changes_nothing()`, `test_list_mismatch_transfers_nothing()`, `test_diverged_target_is_reported_as_failure()`.
+- `ReplicationTests`: `test_config_lists_and_logs_in_a_folder_with_spaces()` (TOML, lists, logs, lock file and mail attachments in a space-containing folder; dry run and real run), `test_full_then_incremental_with_spaces_and_destination_args()` (byte-identical copies, mail attachments, measured transfer totals for full and incremental sends), `test_one_source_to_two_destinations()` (warning without identifiers; three healthy runs with distinct identifiers), `test_recursive_replication_of_child_datasets()`, `test_sanoid_snapshots_replicated_without_sync_snapshot()`, `test_quiet_syncoid_reports_transfer_as_unavailable()`, `test_dry_run_changes_nothing()`, `test_list_mismatch_transfers_nothing()`, `test_diverged_target_is_reported_as_failure()` (default stop with exit 2; since 0.4.61 the mail names the refused pair), `test_diverged_target_continues_with_option_and_still_fails()` (0.4.61: `ContinueOnNoMatchingSnapshots = true` leaves the diverged target untouched, replicates the next pair byte-identically, exits 2 without `SystemAction`).
 - `SshTests`: `test_remote_source_with_plain_key()`, `test_remote_destination_with_encrypted_key_and_configured_passphrase()`, `test_encrypted_key_without_configured_passphrase_fails_with_code_5()`, `test_private_ssh_agent_with_encrypted_key()`, `test_password_authentication_with_sudo_elevation()`, `test_wrong_password_fails_with_code_5()`, `test_unknown_host_key_prompt_is_answered()`, `test_connection_timeout_fails_with_code_6()` (listener that never sends a banner), `test_typed_passphrase_with_password_ask()` (drives `PassWord = "Ask"` through a pseudo-terminal), `test_agent_identity_is_reloaded_after_lifetime_expiry()`, `test_connection_refused_fails_with_code_7()`.
 - `ZfsFailureTests`: `missing_source_case()` helper; `test_missing_source_dataset_stops_list_with_code_8()`, `test_missing_source_dataset_continue_runs_later_pairs()`, `test_missing_destination_parent_is_a_missing_dataset_failure()`, `test_destination_out_of_space_is_fatal_code_12()`, `test_recursive_child_that_disappears_mid_run_fails_with_code_8()` (nested `remove_child_during_parent_transfer()`), `test_remote_destination_out_of_space_is_fatal_code_12()`, `test_resume_unsupported_stops_when_continue_without_resume_is_false()`; `broken_pipe_run()` (nested `drop_connection_once()`) for `test_dropped_ssh_connection_is_retried()` and `test_dropped_ssh_connection_without_retry_fails()`; `broken_pipe_continue_run()` (nested `keep_dropping()`, which terminates the SSH transport of every attempt for the first pair) for `test_exhausted_broken_pipe_skips_pair_and_continues()` (exit 2, second pair byte-identical, no `SystemAction`, failure mail lists the skipped pair) and `test_broken_pipe_max_datasets_stops_the_run()` (limit 1: exit 2, second pair never created).
 - `SafetyTests`: `test_second_run_of_same_config_is_rejected_while_first_runs()`, `test_cron_path_without_sbin_gives_clear_error_and_dry_run_warns()`, `test_system_action_runs_only_after_real_success()`.
@@ -1594,6 +1626,8 @@ The `tests/test_config.py` Boolean checks exercise `DryRun`, `ContinueOnMissingD
 - `_ZFS_MISSING_DATASET_OR_POOL_TEXT`: defines bounded complete English diagnostic shapes, including optional Syncoid critical/property-query wrappers. It recognizes missing datasets/pools on open/import, missing parents/pools on create, and explicit missing receive destinations. It intentionally excludes generic “no datasets found”, debug output, and arbitrary missing-text fragments.
 - `_ZFS_MISSING_DATASET_OR_POOL_RE`: applies the same expression to complete lines remaining at EOF; the live Pexpect matcher requires a physical line ending to avoid accepting an unfinished prefix of a different message.
 - `_SYNCOID_MISSING_DATASET_WARNING_RE`: full-matches the exact disappeared-dataset skip report, accepting current `WARNING` and compatible `WARN` labels. It is the narrowly scoped missing-data exception to ignoring ordinary warnings.
+- `_SYNCOID_NO_MATCHING_SNAPSHOTS_TEXT` / `_SYNCOID_NO_MATCHING_SNAPSHOTS_RE` / `_SYNCOID_NO_MATCHING_SNAPSHOTS_EXIT_CODE` (0.4.61): the complete `Target <name> exists but has no snapshots matching with <name>!` line, with optional leading whitespace and optional `CRITICAL ERROR:` prefix; names may contain spaces. Checked against Syncoid [2.2.0](https://github.com/jimsalterjrs/sanoid/blob/v2.2.0/syncoid) and [2.3.0](https://github.com/jimsalterjrs/sanoid/blob/v2.3.0/syncoid) source, and reproduced with the Debian/Ubuntu `sanoid 2.3.0-1` package. Both versions set exit status `2` for this refusal.
+- `no_matching_snapshots_message(text)`: strips the optional `CRITICAL ERROR:` prefix and surrounding whitespace, so reports show the same sentence for both Syncoid versions.
 
 Verified against [Syncoid revision d39b51a](https://github.com/jimsalterjrs/sanoid/blob/d39b51a013081e86bb26a6859866c34d98c39ea3/syncoid) (`syncdataset`, `getzfsvalue`, `writelog`, and transfer result handling), plus [OpenZFS dataset operations](https://github.com/openzfs/zfs/blob/1f380a4f34da6068d22960807f53cda68a356add/lib/libzfs/libzfs_dataset.c), [pool operations](https://github.com/openzfs/zfs/blob/1f380a4f34da6068d22960807f53cda68a356add/lib/libzfs/libzfs_pool.c), [error descriptions](https://github.com/openzfs/zfs/blob/1f380a4f34da6068d22960807f53cda68a356add/lib/libzfs/libzfs_util.c), and [receive operations](https://github.com/openzfs/zfs/blob/1f380a4f34da6068d22960807f53cda68a356add/lib/libzfs/libzfs_sendrecv.c). Source matching is based on English diagnostics; unrecognized/localized output falls back to normal process-exit handling.
 

@@ -189,6 +189,21 @@ SystemAction = "No"
 # This option never converts missing data into success.
 ContinueOnMissingDataset = false
 
+# Optional. Policy for Syncoid's refusal "Target <destination> exists but has no
+# snapshots matching with <source>!" (exit status 2). The target already exists
+# but shares no snapshot or bookmark with the source, so replicating would mean
+# destroying the target. Syncoid never destroys it; neither does Syncerate.
+# false (default when omitted) = stop the run with exit code 2 and send the
+#                               normal Syncoid-error mail/MQTT failure, as before.
+# true = record that pair as failed and continue with the next pair. When the
+#        list has finished, the run still fails with exit code 2: the failure
+#        mail and MQTT JSON list every refused pair with Syncoid's message, the
+#        legacy MQTT success message is not sent, and SystemAction is not run.
+# This option never converts the refusal into success and never destroys data.
+# A missing dataset/pool (exit 8) or out-of-space error (exit 12) keeps its own
+# handling.
+ContinueOnNoMatchingSnapshots = false
+
 # Syncoid's specific "ZFS resume feature not available" warning policy.
 # true  = log the warning and continue (default when omitted).
 # false = stop the run with exit code 4 and use normal failure reporting.

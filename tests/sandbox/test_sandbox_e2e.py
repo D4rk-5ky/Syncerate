@@ -204,6 +204,31 @@ class ReplicationTests(SandboxTestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(snapshots_of(f"{c.dst}/div"), ["unrelated"])
         self.assertTrue(result.mails and "Error" in result.mails[0]["argv"][1])
+        # Default (option omitted): unchanged stop with Syncoid's exit 2, but
+        # the mail now names the refused pair (0.4.61).
+        self.assertExit(result, 2)
+        self.assertIn(f"Target {c.dst}/div exists but has no snapshots matching with {ds}!",
+                      result.mails[0]["body"])
+
+    def test_diverged_target_continues_with_option_and_still_fails(self):
+        # ContinueOnNoMatchingSnapshots (0.4.61): the refused pair is left
+        # untouched, the next pair replicates byte-identically, the run fails.
+        c = self.case
+        div = c.dataset("div2", 1)
+        good = c.dataset("after-div", 2)
+        subprocess.run(["zfs", "create", f"{c.dst}/div2"], check=True)
+        subprocess.run(["zfs", "snapshot", f"{c.dst}/div2@unrelated"], check=True)
+        marker = c.dir / "marker"
+        c.write_config([(div, f"{c.dst}/div2"), (good, f"{c.dst}/after-div")],
+                       mail="ops@example.test", system_action=f"touch {marker}",
+                       runtime="ContinueOnNoMatchingSnapshots = true")
+        result = c.run()
+        self.assertExit(result, 2)
+        self.assertEqual(snapshots_of(f"{c.dst}/div2"), ["unrelated"])
+        self.assertEqual(tree_digest(good), tree_digest(f"{c.dst}/after-div"))
+        self.assertFalse(marker.exists())
+        self.assertIn("Target has no matching snapshots", result.mails[0]["argv"][1])
+        self.assertIn(f"- {div} -> {c.dst}/div2", result.mails[0]["body"])
 
 
 class SshTests(SandboxTestCase):

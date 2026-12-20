@@ -48,6 +48,7 @@ CONFIG_OPTION_LOCATIONS = {
         "DryRun",
         "SystemAction",
         "ContinueOnMissingDataset",
+        "ContinueOnNoMatchingSnapshots",
         "ContinueWithoutResume",
         "RetryBrokenPipe",
         "BrokenPipeRetryCount",
@@ -281,6 +282,9 @@ def load_app_config(config_path: str) -> AppConfig:
     continue_on_missing_dataset = _boolean(
         runtime, "runtime", "ContinueOnMissingDataset"
     )
+    continue_on_no_matching_snapshots = _boolean(
+        runtime, "runtime", "ContinueOnNoMatchingSnapshots"
+    )
     continue_without_resume = _boolean(
         runtime,
         "runtime",
@@ -403,6 +407,7 @@ def load_app_config(config_path: str) -> AppConfig:
         ssh_agent_key_lifetime_seconds=ssh_agent_key_lifetime_seconds,
         retry_broken_pipe=retry_broken_pipe,
         continue_on_missing_dataset=continue_on_missing_dataset,
+        continue_on_no_matching_snapshots=continue_on_no_matching_snapshots,
         continue_without_resume=continue_without_resume,
         broken_pipe_retry_count=broken_pipe_retry_count,
         broken_pipe_retry_wait_seconds=broken_pipe_retry_wait_seconds,

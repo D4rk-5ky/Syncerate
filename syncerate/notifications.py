@@ -14,9 +14,37 @@ from .logging_setup import (
     format_broken_pipe_failures,
     format_final_run_summary,
     format_missing_dataset_failures,
+    format_no_matching_snapshot_failures,
 )
 from .datasets import format_dataset_validation_report
 from .models import AppConfig, DatasetPair, DatasetValidationReport, ReplicationSummary, RunContext
+
+
+NO_MATCHING_SNAPSHOTS_FIX_TEXT = (
+    "Syncoid refuses to replicate into an existing target that shares no snapshot "
+    "(or bookmark) with its source, because that would require destroying the "
+    "target. Nothing was destroyed. Check whether the target is the right dataset; "
+    "if it may be replaced, rename or destroy it by hand so the next run makes a "
+    "new full copy. Syncoid's --force-delete option would instead destroy such a "
+    "target, including its snapshots, automatically; only add it for a "
+    "destination whose data may be lost. Keeping more snapshots on both sides (Sanoid retention) "
+    "prevents this from happening again."
+)
+
+
+def no_matching_snapshots_mail_text(
+    replication_summary: Optional[ReplicationSummary],
+    heading: str = "Dataset pairs whose target has no snapshot in common with the source:",
+) -> str:
+    """Return the mail block listing refused no-matching-snapshot pairs, or ""."""
+
+    if replication_summary is None or not replication_summary.has_no_matching_snapshot_failure:
+        return ""
+    return (
+        heading + "\n"
+        + format_no_matching_snapshot_failures(replication_summary)
+        + "\n\n" + NO_MATCHING_SNAPSHOTS_FIX_TEXT + "\n\n"
+    )
 
 
 BROKEN_PIPE_SUCCESS_SUBJECT = "Syncerate Succsful - WARNING BROKEN PIPE"
@@ -130,6 +158,7 @@ def MailTo(
     DryRunDatasetCount: Optional[int] = None,
     ErrorMessage: str = "",
     ValidationReport: Optional[DatasetValidationReport] = None,
+    FailureKind: str = "",
 ) -> None:
     """Build and send success, warning-success, and error mail variants.
 
@@ -329,6 +358,7 @@ def MailTo(
                 + format_broken_pipe_failures(ReplicationSummaryData)
                 + "\n\n"
             )
+        body += no_matching_snapshots_mail_text(ReplicationSummaryData)
         body += inline_failure_logs()
 
         if logging_enabled:
@@ -351,6 +381,46 @@ def MailTo(
                 body,
                 recipient,
             )
+
+        WasMailSent(mail_exit_code, stderr_output, logger)
+        return
+
+    if (
+        FailureKind == "no_matching_snapshots"
+        and ReplicationSummaryData is not None
+        and ReplicationSummaryData.has_no_matching_snapshot_failure
+    ):
+        subject_base = dry_run_subject_prefix + "Error running Syncerate.py - Target has no matching snapshots"
+        body = (
+            summary_header(ReplicationSummaryData)
+            + "ContinueOnNoMatchingSnapshots was enabled, so Syncerate recorded each "
+            + "dataset pair that Syncoid refused and continued with the remaining "
+            + f"dataset pairs. The run is marked failed with exit code {Exit_Code} "
+            + "because the refused pairs were not replicated. SystemAction was not run.\n\n"
+            + (f"Failure reason: {ErrorMessage}\n\n" if ErrorMessage else "")
+            + no_matching_snapshots_mail_text(ReplicationSummaryData, "Failed dataset pairs:")
+        )
+        if ReplicationSummaryData.has_broken_pipe_warning:
+            body += (
+                "Dataset pairs skipped after exhausting their Broken Pipe retries "
+                "(ContinueOnBrokenPipe):\n"
+                + format_broken_pipe_failures(ReplicationSummaryData)
+                + "\n\n"
+            )
+        body += inline_failure_logs()
+        if logging_enabled:
+            assert log_file is not None
+            assert error_file is not None
+            subject = subject_base + " (Attaching logs)"
+            attachment_files = [log_file, error_file]
+            if output_file is not None and os.path.isfile(output_file):
+                attachment_files.append(output_file)
+            mail_exit_code, stderr_output = send_mail(
+                subject, body, recipient, attachment_files,
+            )
+        else:
+            subject = subject_base + " (Logs Disabled)"
+            mail_exit_code, stderr_output = send_mail(subject, body, recipient)
 
         WasMailSent(mail_exit_code, stderr_output, logger)
         return
@@ -417,6 +487,7 @@ def MailTo(
             body = summary_header(ReplicationSummaryData)
             if ErrorMessage:
                 body += f"Failure reason: {ErrorMessage}\n\n"
+            body += no_matching_snapshots_mail_text(ReplicationSummaryData)
             body += inline_failure_logs()
 
             mail_exit_code, stderr_output = send_mail(
@@ -433,6 +504,7 @@ def MailTo(
                 subject_and_body,
                 summary_header(ReplicationSummaryData)
                 + (f"Failure reason: {ErrorMessage}\n\n" if ErrorMessage else "")
+                + no_matching_snapshots_mail_text(ReplicationSummaryData)
                 + subject_and_body,
                 recipient,
             )
@@ -486,7 +558,10 @@ def MailTo(
             if Exit_Code == EXIT_LOCK_ERROR
             else "Error running Syncerate.py - This was a script error"
         )
-        error_details = f"Failure reason: {ErrorMessage}\n\n" if ErrorMessage else ""
+        error_details = (
+            (f"Failure reason: {ErrorMessage}\n\n" if ErrorMessage else "")
+            + no_matching_snapshots_mail_text(ReplicationSummaryData)
+        )
         # Report mismatches at the very top, before the final run summary.
         # Keep the regular failure reason and attached/inline logs afterwards.
         mismatch_header = (
@@ -581,6 +656,15 @@ def build_mqtt_status_payload(
             }
             for failure in replication_summary.missing_dataset_failures
         ]
+        failed_datasets.extend(
+            {
+                "source": failure.dataset_pair.source,
+                "destination": failure.dataset_pair.destination,
+                "reason": "\n".join(failure.messages)
+                or "Target has no snapshot in common with the source.",
+            }
+            for failure in replication_summary.no_matching_snapshot_failures
+        )
         # Home Assistant consumers read failed_datasets for failure reasons;
         # pairs skipped after Broken Pipe were not replicated either.
         failed_datasets.extend(
@@ -826,6 +910,19 @@ def send_error_mail(
                 ReplicationSummaryData=replication_summary,
                 DryRun=dry_run,
                 DryRunDatasetCount=dry_run_dataset_count,
+            )
+        elif error.kind == "no_matching_snapshots":
+            MailTo(
+                app_config,
+                run_context,
+                logger,
+                Exit_Code=error.exit_code,
+                RuntimeSeconds=runtime_seconds,
+                ErrorMessage=error.message,
+                ReplicationSummaryData=replication_summary,
+                DryRun=dry_run,
+                DryRunDatasetCount=dry_run_dataset_count,
+                FailureKind=error.kind,
             )
         elif error.kind == "mqtt":
             MailTo(
